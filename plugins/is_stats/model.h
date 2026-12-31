@@ -24,6 +24,7 @@ struct Operator {
     static constexpr const char* labels[] = {"生命上限", "攻击", "防御", "法抗", "攻速"};
     std::array<double, 5> raw{}, current{};
     double interval = 0;
+    int phase = -1, level = 0, favor = -1;
 };
 
 struct Enemy {
@@ -32,6 +33,8 @@ struct Enemy {
     int row = 0, col = 0;
     double hp = 0, max_hp = 0, def = 0, mr = 0;
     bool hidden = false;
+    int level = 0, rank = 0, spawn = 0;
+    double incoming = 1;
 };
 
 struct Effect {
@@ -52,6 +55,8 @@ struct Source {
 
 struct Run {
     std::string topic;
+    std::string focus, level_id;
+    std::optional<int> grade;
     bool in_battle = false;
     std::optional<int> gold, hope, scrap;
     std::vector<Source> sources;
@@ -60,11 +65,11 @@ struct Run {
 };
 
 struct Snapshot {
-    std::uint64_t battle = 0;
     Run run;
     std::map<std::string, Operator> units;
     std::vector<Enemy> enemies;
     std::string error;
+    bool battle = false;
 };
 
 struct Modifier {
@@ -77,9 +82,14 @@ struct BonusReport {
     std::map<std::string, Modifier> attributes;
     std::vector<std::vector<State>> states;
     int pending = 0;
+    Modifier get(const std::string& key) const {
+        auto it = attributes.find(key);
+        return it == attributes.end() ? Modifier{} : it->second;
+    }
 };
 
 BonusReport calculate(const Run& run, const Role& role);
+const char* reason(const Effect& effect);
 const char* attr_name(const std::string& key);
 std::string lower(std::string s);
 
@@ -87,7 +97,7 @@ struct Estimate {
     double per_hit, dps;
 };
 
-// Simplified single-target scenario. The actual event stream is authoritative.
+// Single-target expectation, evaluated independently for every hit.
 inline Estimate estimate(double attack, double interval, const Enemy& target, int type,
                          double scale, int hits, double damage_scale) {
     const double power = std::max(0., attack * scale);

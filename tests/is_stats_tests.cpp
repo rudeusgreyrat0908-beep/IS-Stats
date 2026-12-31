@@ -1,7 +1,5 @@
 #include "../plugins/is_stats/model.h"
-#include "../plugins/is_stats/damage.h"
-#include "../plugins/damage_meter/event_history.h"
-
+#include "../plugins/is_stats/theory.h"
 #include <cstdio>
 #include <stdexcept>
 
@@ -73,83 +71,111 @@ void test_filters() {
     CHECK(near(Modifier{10, .5, 2}.apply(90), 300));
 }
 
-void test_damage() {
-    DamageLog log;
-    ArkEventV1 e;
-    e.battle = 1;
-    e.kind = ARK_BATTLE_START;
-    e.sequence = 1;
-    log.consume(e);
-    std::snprintf(e.actor_id, sizeof(e.actor_id), "test");
-    e.game_time = 2;
-    e.actual_damage = -200;
-    e.calculated_damage = -250;
-    e.damage_type = ARK_DAMAGE_PHYSICAL;
-    e.kind = ARK_DAMAGE;
-    log.consume((++e.sequence, e));
-    log.consume(e);
-    log.begin_segment();
-    for (auto t : {ARK_DAMAGE_MAGICAL, ARK_DAMAGE_TRUE, ARK_DAMAGE_ELEMENTAL, ARK_DAMAGE_HEAL}) {
-        e.game_time += 2;
-        e.damage_type = t;
-        log.consume((++e.sequence, e));
-    }
-    e.kind = ARK_ELEMENTAL;
-    log.consume((++e.sequence, e));
-    e.kind = ARK_BATTLE_END;
-    e.game_time = 12;
-    log.consume((++e.sequence, e));
-    const auto& info = log.details.at("test");
-    CHECK(log.stats.total(true) == 800);
-    CHECK(log.stats.total(false) == 1000);
-    CHECK(log.stats.rows.at("test").elemental_buildup == 250);
-    CHECK(log.stats.rows.at("test").types[3].actual == 200);
-    CHECK(log.stats.ended && log.stats.duration() == 12);
-    CHECK(!log.measuring && log.segment.duration() == 10 && log.segment.total(true) == 600);
-    CHECK(info.maximum[0] == 200 && info.counts[0] == 1);
-    CHECK(info.last_dps(12, 12, 5) == 40);
-    CHECK(info.last_dps(12, 12, 10) == 60);
-    CHECK(info.last_dps(12, 0, 10) == 0);
-    e.battle++;
-    e.game_time = 30;
-    e.kind = ARK_BATTLE_START;
-    e.partial = 1;
-    log.consume((++e.sequence, e));
-    CHECK(log.stats.partial && log.stats.duration() == 0 && log.details.empty() && !log.marked);
-    e.game_time = 32;
-    e.kind = ARK_DAMAGE;
-    e.damage_type = ARK_DAMAGE_PHYSICAL;
-    log.consume((++e.sequence, e));
-    CHECK(log.details.at("test").last_dps(32, 2, 10) == 100);
-    e.sequence += 20;
-    e.game_time = 36;
-    log.consume(e);
-    CHECK(log.stats.partial && log.stats.duration() == 0 && log.stats.total(true) == 200);
-    e.kind = ARK_DAMAGE;
-    e.actual_damage = std::numeric_limits<double>::infinity();
-    log.consume((++e.sequence, e));
-    CHECK(log.stats.total(true) == 200);
+void test_theory() {
+    Run run;
+    run.sources.push_back({"id", "name", "", 1,
+        {{"char_attribute_mul", {{"atk", .15}}},
+         {"char_attribute_add", {{"attack_speed", 25}}},
+         {"global_buff_stack_base_one", {{"damage_scale", 1.20}}, {{"key", "enemy_damage_scale[phy]"}}},
+         {"global_buff_normal", {{"max_hp", -.15}}, {{"key", "enemy_max_hp_down"}}}}});
+    auto report = calculate(run, {});
+    Enemy target;
+    target.def = 200;
+    target.mr = 20;
+    target.max_hp = 19000;
+    target.rank = 1;
+    Scenario s;
+    s.atk = 1000; s.skill_atk = 50; s.skill_speed = 75;
+    s.hits = 5; s.power = 110;
+    auto basic = solve(s, target, report, false);
+    auto result = solve(s, target, report, true);
+    CHECK(near(basic.atk, 1150) && near(basic.dps, 1425));
+    CHECK(near(result.atk, 1650));
+    CHECK(near(result.per_hit, 1938));
+    CHECK(near(result.interval, .5));
+    CHECK(near(result.volley, 9690));
+    CHECK(near(result.dps, 19380));
+    CHECK(near(cycle(basic, result, 15, 30), 7410));
+    CHECK(cycle(basic, result, 0, 0) == 0);
+    s.apply_stats = false;
+    CHECK(near(solve(s, target, report, false).atk, 1000));
+    CHECK(near(solve(s, target, report, false).interval, 1));
+    s.apply_damage = false;
+    CHECK(near(solve(s, target, report, false).dps, 800));
+    s.type = 1;
+    CHECK(near(solve(s, target, report, false).dps, 800));
+    s.skill_time = -1;
+    CHECK(solve(s, target, report, true).dps == 0);
+    auto estimated = preview(target, Stage{"rogue_5"}, 8, report);
+    CHECK(near(estimated.hp, 19000 * 1.4 * 1.2 * .85));
+    CHECK(near(estimated.def, 240));
+    CHECK(near(solve(s, estimated, report, false).dps, 720));
+    s.type = 2;
+    CHECK(near(solve(s, estimated, report, false).dps, 1000));
+    target.rank = 0;
+    CHECK(near(preview(target, Stage{"rogue_5"}, 8, {}).hp, 26600));
+    CHECK(near(preview(target, Stage{"rogue_6"}, 4, {}).hp, 19000));
+    CHECK(near(preview(target, Stage{"rogue_6"}, 5, {}).hp, 24700));
+    CHECK(std::string(reason({"char_random_target_attribute"})).find("随机") != std::string::npos);
+    CHECK(std::string(reason({"global_buff_normal", {}, {{"key", "atk_up_on_skill_start"}}})).find("技能") != std::string::npos);
+    CHECK(std::string(reason({"unknown"})).find("暂未支持") != std::string::npos);
 }
 
-void test_truncated_history() {
-    ark::damage_meter::EventHistory events(2);
-    ArkEventV1 e;
-    e.kind = ARK_BATTLE_START;
-    events.publish(e);
-    e.kind = ARK_DAMAGE;
-    e.damage_type = ARK_DAMAGE_PHYSICAL;
-    e.actual_damage = e.calculated_damage = 50;
-    e.actor_id[0] = 'A';
-    for (int i = 0; i < 5; ++i) {
-        e.game_time = i;
-        events.publish(e);
+void test_catalog() {
+    std::istringstream in(
+        "IS_STATS_V2\nT\t0\t0\nT\t10070\t50\n"
+        "O\ttest\tTest\tsniper\tranged\tfastshot\t2\t90\t437\t540\t1\t100\t90\t0\n"
+        "K\ttest\t3\tBurst\t10\t0\t1.1\t5\t-0.11\t15\t30\n"
+        "S\trogue_5\tid\tNode\tnormal\t0\t0\t0\n"
+        "E\tx\tA\t0\t1\t19000\t200\t20\t2\n"
+        "S\trogue_5\tid\tNode\treplacement\t1\t0\t0\n"
+        "E\ty\tB\t0\t0\t1700\t0\t0\t1\nEND\t2\t2\n");
+    auto c = Catalog::parse(in);
+    Run run;
+    run.topic = "rogue_5"; run.focus = "id";
+    CHECK(c.match(run) == 0);
+    run.focus = "";
+    CHECK(c.match(run) == -1);
+    run.focus = "id"; run.topic = "rogue_3";
+    CHECK(c.match(run) == -1);
+    CHECK(c.stages[0].rows[0].max_hp == 19000 && c.stages[1].rows[0].spawn == 1);
+    CHECK(c.favor(0) == 0 && c.favor(10070) == 50 && c.favor(25570) == 50);
+    auto& op = c.ops.at("test");
+    CHECK(near(op.phases.at(2).attack(90, 50), 630));
+    CHECK(near(op.phases.at(2).attack(1, 0), 437));
+    Scenario s;
+    s.atk = 630;
+    s.preset(op.skills.at(0));
+    CHECK(s.hits == 5 && s.cooldown == 30);
+    CHECK(near(solve(s, c.stages[0].rows[0], {}, true).dps, (693-200)*5/.89));
+    for (std::string bad : {"test", "IS_STATS_V2\n", "IS_STATS_V2\nT\t0\tNaN\nEND\t0\t1\n",
+                            "IS_STATS_V2\nS\ta\tb\tc\td\t5\t1\t1\nEND\t1\t1\n"}) {
+        std::istringstream stream(bad);
+        bool rejected = false;
+        try { Catalog::parse(stream); } catch (const std::exception&) { rejected = true; }
+        CHECK(rejected);
     }
-    ArkReadStatusV1 status;
-    ArkEventV1 batch[2];
-    DamageLog log;
-    for (size_t i = 0, n = events.read(0, batch, 2, &status); i < n; ++i) log.consume(batch[i]);
-    CHECK(log.stats.partial && log.stats.duration() == 1 && log.stats.total(true) == 100);
-    CHECK(events.read(log.stats.sequence, batch, 2, &status) == 0);
+}
+
+void verify_local(const wchar_t* path) {
+    Catalog c;
+    c.load(std::filesystem::path(path));
+    CHECK(c.error.empty());
+    Run run;
+    run.topic = "rogue_5";
+    auto hp = [&](const char* id, const char* key) {
+        run.focus = id;
+        CHECK(c.match(run) >= 0);
+        for (const auto& e : c.stages.at(c.match(run)).rows)
+            if (e.id == key) return e.hp;
+        return -1.;
+    };
+    CHECK(near(hp("ro5_n_1_1","enemy_1395_dhxts"), 1700));
+    CHECK(near(hp("ro5_n_1_1","enemy_1396_dhdts"), 19000));
+    CHECK(near(hp("ro5_e_1_1","enemy_1395_dhxts"), 2040));
+    CHECK(near(hp("ro5_e_1_1","enemy_1396_dhdts"), 22800));
+    CHECK(c.ops.at("char_103_angel").phases.at(2).attack(90, 50) == 630);
+    std::printf("IS Stats: %zu profiles and %zu stages\n", c.ops.size(), c.stages.size());
 }
 
 void test_estimate() {
@@ -164,11 +190,12 @@ void test_estimate() {
 }
 } // namespace
 
-int wmain() {
+int wmain(int argc, wchar_t** argv) {
     try {
         test_filters();
-        test_damage();
-        test_truncated_history();
+        test_theory();
+        test_catalog();
+        if (argc == 2) verify_local(argv[1]);
         test_estimate();
         std::printf("IS Stats: %d checks passed\n", checks);
         return 0;

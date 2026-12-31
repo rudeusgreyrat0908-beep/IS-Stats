@@ -18,7 +18,7 @@ void warn(std::string& into, const std::string& message) {
 }
 
 // All collection traversal is bounded. In particular a failed dictionary read is
-// not a valid empty inventory. Keep the HUD and the event reader independent.
+// not a valid empty inventory.
 struct View {
     Runtime& r;
 
@@ -213,28 +213,69 @@ struct View {
         });
     }
 
+    // Read only a visible battle detail panel. A cursor can describe a previously
+    // visited node, and a cached view may survive after the popup has been hidden.
+    std::string focused_stage(const std::string& topic) {
+        auto* type = r.find("Torappu.UI.Roguelike", "RoguelikeFocusView");
+        Root managed(r, r.type_object(r.class_type(type)));
+        auto* find = r.method(r.find("UnityEngine", "Object"), "FindObjectOfType", 1, {"System.Type"});
+        Root view(r, r.invoke(find, nullptr, {managed.get()}));
+        if (!view.get() || !r.unbox<bool>(r.call(view.get(), "get_isActiveAndEnabled"))) return {};
+        Root panel(r, field(view.get(), "_panelBattleInfo"));
+        if (!panel.get()) return {};
+        Root go(r, r.call(panel.get(), "get_gameObject"));
+        if (!r.unbox<bool>(r.call(go.get(), "get_activeInHierarchy"))) return {};
+        Root model(r, field(view.get(), "m_cacheModel"));
+        const auto displayed = r.string(r.call(view.get(), "get_cacheStageId"));
+        if (!model.get()) return displayed;
+        const auto model_topic = text(model.get(), "topicId");
+        if (!model_topic.empty() && model_topic != topic) return {};
+        const auto id = text(model.get(), "focusStageId");
+        if (id.empty()) return displayed;
+        return displayed.empty() || displayed == id ? id : std::string{};
+    }
+
     Run inventory() {
         Run run;
         Root player(r, r.singleton(r.find("Torappu", "PlayerData")));
         Root model(r, r.call(player.get(), "get_data"));
         Root current(r, field(field(model.get(), "rlv2"), "current"));
-        run.topic = text(field(current.get(), "game"), "theme");
+        Root game(r, field(current.get(), "game"));
+        run.topic = text(game.get(), "theme");
         if (run.topic.empty()) return run;
+        try { run.focus = focused_stage(run.topic); }
+        catch (const std::exception& ex) { warn(run.warning, "自动识别节点不可用，可手选关卡"); }
+        try { run.grade = r.get<int>(game.get(), "modeGrade"); }
+        catch (const std::exception& ex) { warn(run.warning, "未读到难度"); }
         Root properties(r, field(field(current.get(), "player"), "property"));
-        if (properties.get()) run.gold = r.get<int>(properties.get(), "gold");
-        Root detail(r, topic_detail(run.topic));
+        if (properties.get()) {
+            run.gold = r.get<int>(properties.get(), "gold");
+            try {
+                Root pop(r, field(properties.get(), "population"));
+                if (pop.get()) run.hope = r.get<int>(pop.get(), "max") - r.get<int>(pop.get(), "cost");
+            } catch (const std::exception&) { warn(run.warning, "未读到希望"); }
+        }
+        Root detail;
+        try { detail = Root(r, topic_detail(run.topic)); }
+        catch (const std::exception& ex) { warn(run.warning, ex.what()); }
         if (!detail.get()) warn(run.warning, "主题表未就绪，暂时只显示藏品 ID");
         auto* relics = field(field(current.get(), "inventory"), "relic");
         if (!relics) warn(run.warning, "背包尚未就绪");
-        dictionary(relics, [&](void* row) {
+        try { dictionary(relics, [&](void* row) {
             auto id = text(row, "id");
             Root def(r, lookup(field(detail.get(), "relics"), id));
             source(run, detail.get(), def.get(), id, r.get<int>(row, "layer"), nullptr);
-        });
+        }); } catch (const std::exception& ex) { warn(run.warning, ex.what()); }
         try {
             Root chars(r, table("CharacterDB"));
             dictionary(field(field(current.get(), "troop"), "chars"), [&](void* row) {
-                add_operator(run, chars.get(), text(row, "charId"));
+                const auto id = text(row, "charId");
+                if (id.empty()) return;
+                add_operator(run, chars.get(), id);
+                auto& op = run.roster.at(id);
+                op.level = r.get<int>(row, "level");
+                op.phase = r.get<int>(row, "evolvePhase");
+                op.favor = r.get<int>(row, "favorPoint");
             });
         }
         catch (const std::exception& ex) { warn(run.warning, ex.what()); }
@@ -309,7 +350,7 @@ struct View {
 
 } // namespace
 
-Snapshot Reader::sample(std::uint64_t battle) {
+Snapshot Reader::sample() {
     auto& r = runtime_;
     if (!ready_) {
         r.initialize();
@@ -318,17 +359,14 @@ Snapshot Reader::sample(std::uint64_t battle) {
     Runtime::Attachment attachment(r);
     View view{r};
     Snapshot out;
-    out.battle = battle;
-    if (battle == 0) {
-        cached_battle_ = 0;
-        cached_run_ = {};
+    auto* klass = r.find("Torappu.Battle", "BattleController");
+    Root controller(r, r.invoke(r.method(klass, "get_instanceOrNull", 0), nullptr));
+    if (!controller.get() || view.enum_name(controller.get(), "m_state") != "playing") {
         out.run = view.inventory();
         return out;
     }
-    auto* klass = r.find("Torappu.Battle", "BattleController");
-    Root controller(r, r.invoke(r.method(klass, "get_instanceOrNull", 0), nullptr));
-    if (!controller.get()) throw std::runtime_error("BattleController unavailable");
-    if (battle != cached_battle_) {
+    out.battle = true;
+    {
         Root mode(r, view.field(controller.get(), "m_gameMode"));
         if (mode.get() && r.class_field(r.object_class(mode.get()), "m_input") &&
             r.class_field(r.object_class(mode.get()), "m_roguelikeManager")) {
@@ -336,14 +374,9 @@ Snapshot Reader::sample(std::uint64_t battle) {
                 out.run = view.battle_run(mode.get());
                 try { view.deck(out.run, controller.get()); }
                 catch (const std::exception& ex) { warn(out.error, ex.what()); }
-                if (!out.run.topic.empty() && out.run.warning.empty()) {
-                    cached_run_ = out.run;
-                    cached_battle_ = battle;
-                }
+                out.run.level_id = r.string(r.call(controller.get(), "get_levelId"));
             } catch (const std::exception& ex) { warn(out.error, ex.what()); }
         }
-    } else {
-        out.run = cached_run_;
     }
     Root manager(r, r.call(controller.get(), "get_unitManager"));
     if (manager.get()) {

@@ -1,0 +1,54 @@
+"""Run with Python 3.10+ from the source checkout. No client or SDK needed."""
+import sys
+from pathlib import Path
+import unittest
+from collections import Counter
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "is_stats"))
+from export_catalog import enemy, stage_enemies
+
+
+def field(value, defined=True):
+    return {"m_defined": defined, "m_value": value}
+
+
+class CatalogTests(unittest.TestCase):
+    def setUp(self):
+        self.db = {"a": {0: {"name": field("A"), "levelType": field(1),
+                             "attributes": {"maxHp": field(1000), "def": field(200)}},
+                         1: {"attributes": {"maxHp": field(1200), "def": field(0, False)}}}}
+        self.ref = {"useDb": True, "id": "a", "level": 1,
+                    "overwrittenData": {"attributes": {"magicResistance": field(15)}}}
+        self.doc = {"enemyDbRefs": [self.ref],
+                    "runes": [{"difficultyMask": 2, "key": "enemy_attribute_mul",
+                               "blackboard": [{"key": "max_hp", "value": 1.2},
+                                              {"key": "enemy", "valueStr": "a|b"}]}],
+                    "waves": [{"fragments": [{"actions": [
+                        {"actionType": 0, "key": "a", "hiddenGroup": "optional"}]}]}]}
+
+    def test_inherit_and_overwrite(self):
+        self.assertEqual(enemy(self.db, self.ref), ("a", "A", 1, 1, 1200, 200, 15))
+        self.ref["overwrittenData"]["attributes"]["def"] = field(0)
+        self.assertEqual(enemy(self.db, self.ref)[5], 0)
+
+    def test_hard_and_conditional(self):
+        def preview(mask):
+            return next(stage_enemies(self.doc, mask, self.db, Counter()))
+        self.assertEqual(preview(1)[5:], (1200, 200, 15, 1))
+        self.assertEqual(preview(2)[5:], (1440, 200, 15, 1))
+        self.doc["runes"][0]["blackboard"][1]["valueStr"] = "aa|b"
+        self.assertEqual(preview(2)[5], 1200)
+        self.doc["waves"][0]["fragments"][0]["actions"].append({"actionType": 0, "key": "a"})
+        self.assertEqual(preview(2)[-1], 2)
+        self.doc["waves"] = []
+        self.assertEqual(preview(1)[-1], 0)
+
+    def test_missing_level(self):
+        self.ref["level"] = 5
+        issues = Counter()
+        self.assertEqual(list(stage_enemies(self.doc, 1, self.db, issues)), [])
+        self.assertEqual(sum(issues.values()), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

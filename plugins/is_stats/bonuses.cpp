@@ -143,6 +143,26 @@ const char* attr_name(const std::string& key) {
     return key.c_str();
 }
 
+const char* reason(const Effect& e) {
+    const std::string name = e.key + " " + tag(e, "key");
+    auto has = [&](const char* key) { return name.find(key) != std::string::npos; };
+    if (has("random_target")) return "随机目标，无法确定是否选中该干员";
+    if (e.numbers.contains("prob") || has("_prob")) return "概率效果，不能当作常驻加成";
+    if (has("skill_start") || has("on_skill")) return "技能触发，未按常驻加成计算";
+    if (e.numbers.contains("duration")) return "限时生效，未计算覆盖时间";
+    if (has("condition") || has("validator")) return "尚不能确认触发条件";
+    if (has("reward") || has("recruit") || has("shop_") || has("node_") || has("map_"))
+        return "探索、招募或奖励效果，不折算为常驻属性";
+    if (has("squad")) return "依赖队伍构成，未核对全部条件";
+    if (e.strings.contains("stack_by_res") && !e.active_layer)
+        return "资源数量或叠层规则未确认";
+    if (e.strings.contains("selector.char") || e.strings.contains("selector.sub_profession"))
+        return "干员、分支或附加条件未确认";
+    if (has("ability") || has("global_buff")) return "特殊能力，暂未实现该效果的计算";
+    if (e.key.empty()) return "未读到效果配置";
+    return "暂未支持这组参数，保留原始说明";
+}
+
 BonusReport calculate(const Run& run, const Role& role) {
     BonusReport report;
     for (const Source& source : run.sources) {

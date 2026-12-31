@@ -1,23 +1,33 @@
 #pragma once
 
-#include "damage.h"
-#include "model.h"
+#include "theory.h"
 
 namespace ark::is_stats {
 
 struct Panel {
-    std::string selected;
+    Catalog catalog;
+    std::string selected, loaded, focus, topic, preset;
     std::uint32_t target = 0;
-    int profession = 0, position = 0, damage_type = 0;
-    int hits = 1;
-    float multiplier = 100, damage_scale = 100;
+    int profession = 0, position = 0;
     bool filter_role = false, hidden = false, pending_only = false;
-    char relic_search[96]{}, enemy_search[96]{};
+    bool follow = true, auto_grade = true, show_all = false, open_node = false;
+    bool in_battle = false;
+    int stage = -1, row = -1, grade = 0;
+    float extra_hp = 100;
+    int phase = 0, level = 1, trust = 0;
+    Scenario input;
+    float defense = 0, resistance = 0, hp = 0;
+    char relic_search[96]{}, enemy_search[96]{}, stage_search[96]{}, op_search[96]{};
 
-    void draw(const Snapshot& data, DamageLog& log, bool replay);
+    void draw(const Snapshot& data, bool test);
     void bonuses(const Run& run, const Operator* op);
-    void damage(const Snapshot& data, DamageLog& log, const Operator* op);
+    void damage(const Snapshot& data, const Operator* op);
     void enemies(const Snapshot& data);
+    void nodes(const Snapshot& data);
+    void sync(const Snapshot& data);
+    void load_profile(const Profile& p);
+    void choose_stage(int index);
+    Enemy projected(const Run& run, int index) const;
 };
 
 } // namespace ark::is_stats
