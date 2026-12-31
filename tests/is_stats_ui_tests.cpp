@@ -21,10 +21,12 @@ int wmain() {
     view.run.topic = "rogue_5";
     view.run.focus = "ro5_n_1_1";
     view.run.grade = 8;
+    view.run.started = 77;
     view.run.sources = {
         {"rogue_5_relic_legacy_24", "显圣吊坠", "", 1,
          {{"char_attribute_mul", {{"atk", .15}}, {{"selector.buildable", "ranged"}}}}},
         {"rogue_5_relic_legacy_20", "军团护心镜", "", 1, {{"char_attribute_mul", {{"def", .25}}}}},
+        {"switch", "闪避加攻", "", 1, {{"global_buff_normal", {{"atk", 1.3}}, {{"key", "rogue_2_attr_up[evade]"}}}}},
         {"unknown", "conditional", "", 1, {{"custom_condition"}}}
     };
     Operator op{"char_103_angel", "能天使", {"sniper", "ranged"}, "skchr_angel_3", true};
@@ -54,14 +56,14 @@ int wmain() {
             case 2: panel.damage(view, &op); break;
             case 3: panel.enemies(view); break;
             case 4: panel.nodes(view); break;
-            case 5: panel.row = 0; panel.input.preset(p.skills[0]); panel.damage(view, &op); break;
+            case 5: panel.row = 0; panel.damage(view, &op); break;
             }
             ImGui::End();
             ImGui::Render();
         }
         if (panel.selected != op.id || ImGui::GetDrawData()->TotalVtxCount < 100) return 2;
     }
-    if (panel.stage != 0 || panel.input.atk != 630 || panel.input.hits != 5) return 3;
+    if (panel.stage != 0 || panel.floor != 1 || panel.floor_source.empty()) return 3;
     view.run.focus.clear();
     panel.sync(view);
     if (panel.stage != -1 || panel.row != -1) return 4;
@@ -82,32 +84,55 @@ int wmain() {
     panel.follow = false;
     panel.choose_stage(0);
     panel.grade = 4;
-    if (std::abs(panel.projected(view.run, 0).hp - 2380.) > .001) return 8;
+    panel.resolve_floor(view.run);
+    if (std::abs(panel.projected(view.run, 0).hp - 2380. * 1.01) > .001) return 8;
     view.run.topic = "rogue_5";
     op.phase = 2; op.level = 90; op.potential = 4; op.trust = 50;
+    op.ranks = {7,8,10}; op.skills_read = true;
     op.skill_index = 3; op.skill_rank = 10; op.module = "Y"; op.module_level = 3;
     p.potential[4] = {27,0}; p.modules.push_back({"Y","module",3,60,{43,0}});
     p.references.push_back({p.skills[0],1,"test"});
     view.run.roster[op.id] = op;
     panel.sync(view);
-    if (!panel.observed || panel.input.atk != 700 || panel.input.hits != 5 || panel.reference != 0) return 9;
+    if (!panel.observed) return 9;
+    Training t(panel.catalog, p, &*panel.observed);
+    if (t.base.atk != 700 || !t.module || t.ranks[2] != 10) return 9;
     view.run.roster[op.id].level = 30;
     panel.sync(view);
-    if (panel.level != 30 || panel.module != -1) return 10;
+    Training low(panel.catalog, p, &*panel.observed);
+    if (low.level != 30 || low.module) return 10;
     panel.catalog.stages.push_back({"rogue_5","ro5_sv_1","Sky","path/level_sv",0,false,false,{}});
     view.run.focus = "ro5_sv_1";
     panel.sync(view);
-    if (panel.stage != 1 || panel.kind != Kind::sky) return 11;
+    if (panel.stage != 1 || panel.kind != Kind::sky || !panel.floor_source.empty()) return 11;
+    panel.manual_floor = true; panel.floor = 3;
+    panel.sync(view);
+    if (!panel.manual_floor || panel.floor != 3) return 15;
+    view.run.floor = 4; view.run.started = 78;
+    panel.sync(view);
+    if (panel.manual_floor || panel.floor != 4 || panel.floor_source.empty()) return 16;
+    view.run.floor.reset();
+    auto& deck = view.run.roster.at(op.id);
+    deck.ranks = {}; deck.skills_read = false;
     view.battle = view.run.in_battle = true;
     view.run.level_id = "level_sv"; view.run.focus.clear();
     panel.sync(view);
-    if (panel.stage != 1) return 12;
+    if (panel.stage != 1 || panel.floor != 4 || !panel.observed || panel.observed->ranks[1] != 8) return 12;
     panel.catalog.stages.push_back({"rogue_5","ro5_sv_1_b","Sky","path/level_sv",0,false,false,{}});
     if (panel.catalog.match(view.run) != -1) return 13;
     view.battle = view.run.in_battle = false;
     view.run.roster.clear();
     panel.sync(view);
-    if (panel.observed || panel.potential != 1 || panel.input.atk != 630) return 14;
+    if (panel.observed || Training(panel.catalog,p,nullptr).base.atk != 630) return 14;
+    panel.triggers.enabled["switch"] = true;
+    panel.selected = "char_1013_chen2";
+    panel.sync(view);
+    if (panel.triggers.enabled.contains("switch")) return 18;
+    panel.selected = op.id; panel.sync(view);
+    if (!panel.triggers.enabled.at("switch")) return 19;
+    view.run.started = 79;
+    panel.sync(view);
+    if (panel.floor || !panel.floor_source.empty() || !panel.triggers.enabled.empty()) return 17;
     ImGui::DestroyContext();
     std::puts("IS Stats: populated ImGui window and 4 panels passed");
     return 0;

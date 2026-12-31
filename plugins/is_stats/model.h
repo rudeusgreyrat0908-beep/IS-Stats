@@ -29,6 +29,7 @@ struct Operator {
     int trust = -1, potential = 0, skill_index = 0, skill_rank = 0, module_level = 0;
     std::string module;
     std::array<int, 3> ranks{};
+    bool skills_read = false;
     bool operator==(const Operator&) const = default;
 };
 
@@ -60,7 +61,9 @@ struct Source {
 
 struct Run {
     std::string topic;
-    std::string focus, level_id;
+    std::string focus, level_id, focus_zone;
+    std::int64_t started = 0;
+    std::string floor_source;
     std::vector<std::string> alternatives;
     std::optional<int> grade, floor;
     bool in_battle = false;
@@ -69,6 +72,22 @@ struct Run {
     std::map<std::string, Operator> roster;
     std::string warning;
 };
+
+// Zone dictionary keys are opaque. In particular zone_sky_1 and ro6_t_8
+// describe a region or encounter, not a depth.
+inline int map_floor(const std::string& zone) {
+    if (!zone.starts_with("zone_") || zone.size() < 6 || zone[5] < '1' || zone[5] > '7') return 0;
+    if (zone.size() > 6 && zone[6] != '_') return 0;
+    return zone[5] - '0';
+}
+
+inline void locate(Run& run, const std::string& zone, const char* hint) {
+    if (run.floor) return;
+    if (int depth = map_floor(zone)) {
+        run.floor = depth;
+        run.floor_source = hint;
+    }
+}
 
 struct Snapshot {
     Run run;
@@ -94,9 +113,12 @@ struct BuffWindow {
     double atk = 0, seconds = 0;
 };
 struct Conditions {
-    int uses = 1, blocked = 0, scrap = 0, value = 0, free_slots = 0;
-    bool first_deploy = false, on_spawn = false, evaded = false, took_hit = false;
-    bool candle = false, special_tile = false, fresh_enemy = true;
+    // An explicit choice affects only the conditional parts of that source.
+    std::map<std::string, bool> enabled;
+    std::map<std::string, int> stacks;
+    int uses = 1, scrap = 0, value = 0, free_slots = 0;
+    bool ammo_skills = true;
+    bool special_tile = false, fresh_enemy = true;
 };
 struct BonusReport {
     std::map<std::string, Modifier> attributes;
@@ -104,6 +126,27 @@ struct BonusReport {
     std::vector<BuffWindow> opening;
     double stacked_atk = 0, previous_atk = 0;
     double first_damage = 1;
+    double weak = 1, physical_weak = 1, arts_weak = 1;
+    double ammo_atk = 0, ammo_limit = 0, ammo_speed = 0, ammo_seconds = 0, ammo_refill = 0;
+    struct Switch { std::string hint; bool on; };
+    std::map<std::string, Switch> switches;
+    std::map<std::string, int> stack_caps;
+    double vulnerability(int type) const {
+        const char* name = type == 1 ? "enemy_damage_scale[mag]" :
+            type == 2 ? "enemy_damage_scale[pure]" : "enemy_damage_scale[phy]";
+        const auto specific = type == 0 ? physical_weak : type == 1 ? arts_weak : 1.;
+        return get(name).scale * get("enemy.incoming").scale * weak * specific;
+    }
+    std::array<std::map<std::string, Modifier>, 3> ranked;
+    Modifier enemy_stat(int rank, const std::string& key) const {
+        Modifier total = get("enemy_" + key + "_down");
+        if (rank >= 1 && rank <= 2 && ranked[rank].contains(key)) {
+            const auto& m = ranked[rank].at(key);
+            total.percent += m.percent;
+            total.flat += m.flat;
+        }
+        return total;
+    }
     double resident_hp = 1;
     Modifier get(const std::string& key) const {
         auto it = attributes.find(key);

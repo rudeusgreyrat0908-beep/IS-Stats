@@ -14,6 +14,18 @@ inline int floor_rate(const Stage& stage, int grade) {
     return 0;
 }
 
+inline int stage_floor(const Stage& s) {
+    if (s.kind() == Kind::sky && s.id.ends_with("_dlc1")) return 6;
+    if (s.kind() == Kind::omen || (s.topic == "rogue_5" && s.id == "ro5_dv_5")) return 5;
+    // Only normal and emergency identifiers encode a regular floor. The
+    // number in a boss, encounter, resident or sky ID identifies a battle.
+    if (s.topic != "rogue_4" && s.topic != "rogue_5" && s.topic != "rogue_6") return 0;
+    const auto& id = s.id;
+    if (id.size() >= 9 && (id.substr(3, 3) == "_n_" || id.substr(3, 3) == "_e_") &&
+        id[6] >= '1' && id[6] <= '7' && id[7] == '_') return id[6] - '0';
+    return 0;
+}
+
 inline int effective_floor(const Stage& s, int floor) {
     if (floor <= 0) return 0;
     if (s.kind() == Kind::sky) return s.id.ends_with("_dlc1") ? 6 : std::min(floor, 5);
@@ -76,9 +88,9 @@ inline Enemy preview(Enemy e, const Stage& stage, int grade, const BonusReport& 
     }
     if (e.name != "“饮露餐风”" && e.name != "饮露餐风" && !e.id.starts_with("trap_"))
         hp *= std::pow(1 + floor_rate(stage, grade) / 100., effective_floor(stage, floor));
-    e.max_hp = e.hp = std::max(1., report.get("enemy_max_hp_down").apply(
+    e.max_hp = e.hp = std::max(1., report.enemy_stat(e.rank, "max_hp").apply(
         report.get("enemy.max_hp").apply(e.max_hp) * hp * extra_hp));
-    e.def = std::max(0., report.get("enemy_def_down").apply(report.get("enemy.def").apply(e.def) * def));
+    e.def = std::max(0., report.enemy_stat(e.rank, "def").apply(report.get("enemy.def").apply(e.def) * def));
     e.mr = report.get("enemy.magic_resistance").apply(e.mr);
     return e;
 }
@@ -95,6 +107,8 @@ struct Scenario {
     int basic_hits = 1;
     double basic_power = 1, talent_mr = 0;
     double talent = 0, haste = 0, arts = 0, elite_power = 1, per_stack = 0;
+    double spare_shot = 0;
+    bool chen_y3 = false;
     bool angel_x = false, angel_y = false, lord = false, silver_skill = false;
 
     void training(const Profile& p, int phase, int level, int trust, int potential, const Module* mod) {
@@ -117,7 +131,21 @@ struct Scenario {
         talent_mr = p.role.id == "char_350_surtr" && phase > 0 ?
             (phase == 2 ? 20 : 12) + (potential >= 5 ? 2 : 0) : 0;
         if (basic_hits == 2 && !automatic && hits == 1) hits = 2;
-        if (p.role.id == "char_103_angel") {
+        chen_y3 = false;
+        spare_shot = 0;
+        if (branch == "reaperrange") basic_power = 1.5;
+        if (p.role.id == "char_1013_chen2") {
+            const int x = mod && mod->id == "uniequip_002_chen2" ? mod->level : 0;
+            const int y = mod && mod->id == "uniequip_003_chen2" ? mod->level : 0;
+            basic_power = x ? 1.6 : 1.5;
+            if (phase >= 1) spare_shot = (phase == 1 ? .15 : x == 3 ? .25 : x == 2 ? .23 : .2)
+                                      + (potential >= 5 ? .02 : 0);
+            if (phase == 2) {
+                chen_y3 = y == 3;
+                haste = chen_y3 ? 12 : 8;
+                talent = chen_y3 ? .15 : y == 2 ? .10 : 0;
+            }
+        } else if (p.role.id == "char_103_angel") {
             angel_x = mod && mod->id == "uniequip_002_angel";
             angel_y = mod && mod->id == "uniequip_003_angel";
             if (phase >= 1) haste = (phase == 2 ? 12 : 6) + (potential >= 3 ? 3 : 0);
@@ -177,6 +205,8 @@ inline Output solve(const Scenario& input, Enemy enemy, const BonusReport& repor
         speed.flat += input.skill_speed;
         time.flat += input.skill_time;
     }
+    if (skill && input.chen_y3) { a.percent += .13; speed.flat += 8; }
+    if (!skill) speed.flat += stat("field.speed_idle").flat;
     const double atk = std::max(0., a.apply(base));
     const double aspd = std::clamp(speed.apply(input.speed) + input.haste + input.field_speed +
         stat("field.attack_speed").flat + (input.angel_y && !input.air ? 8 : 0), 10., 600.);
@@ -192,11 +222,10 @@ inline Output solve(const Scenario& input, Enemy enemy, const BonusReport& repor
     enemy.mr = penetration("magic_resist_penetrate", "magic_resist_penetrate_fixed",
                            enemy.mr, input.ignore_mr + input.talent_mr);
     auto multiplier = [&](int type) {
-        static constexpr const char* keys[] = {"enemy_damage_scale[phy]", "enemy_damage_scale[mag]",
-                                               "enemy_damage_scale[pure]"};
         double factor = enemy.all_incoming * (type == 2 ? 1 : enemy.incoming);
         if (input.apply_damage) {
-            factor *= report.get(keys[type]).scale;
+            factor *= report.vulnerability(type) * report.get("damage.out").scale;
+            if (type != 2) factor *= report.get("damage.block").scale * report.get("enemy.resist").scale;
             if (type == 1) factor *= report.get("damage_scale[caster]").scale;
         }
         if (skill) factor *= std::max(0.f, input.damage) / 100.;
@@ -206,6 +235,7 @@ inline Output solve(const Scenario& input, Enemy enemy, const BonusReport& repor
     const int hits = skill ? std::clamp(input.hits, 1, 999) : input.basic_hits;
     double power = skill ? input.power / 100. : input.basic_power;
     if (skill ? input.no_skill : input.no_basic) power = 0;
+    if (input.apply_damage) power *= report.get("power.out").scale;
     if (input.angel_x && input.air) power *= 1.1;
     if (input.lord && input.distant && !(skill && input.silver_skill)) power *= .8;
     if (enemy.rank == 1 || enemy.rank == 2) power *= input.elite_power;

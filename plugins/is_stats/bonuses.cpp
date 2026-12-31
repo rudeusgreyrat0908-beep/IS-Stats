@@ -1,6 +1,7 @@
 #include "model.h"
 
 #include <cctype>
+#include <string_view>
 
 namespace ark::is_stats {
 
@@ -36,7 +37,11 @@ const Labels other{
     {"enemy_lighter", "敌人重量"}, {"damage_scale[caster]", "术师法术伤害"},
     {"field.atk", "局内攻击"}, {"field.max_hp", "局内生命"}, {"field.def", "局内防御"},
     {"field.attack_speed", "局内攻速"}, {"heal_scale", "治疗倍率"},
-    {"level_max_cost_add", "费用上限"}
+    {"level_max_cost_add", "费用上限"}, {"damage.out", "我方造成伤害"},
+    {"power.out", "我方攻击倍率"}, {"damage.block", "对阻挡目标物法增伤"},
+    {"enemy.ep", "敌人元素损伤"}, {"enemy.element", "敌人元素易伤"},
+    {"enemy.incoming", "敌人全伤害易伤"}, {"field.speed_idle", "非技能攻速"},
+    {"field.magic_resistance", "局内法抗"}, {"field.block_cnt", "局内阻挡数"}
 };
 
 std::string tag(const Effect& e, const char* key) {
@@ -70,11 +75,17 @@ std::optional<int> layers(const Run& run, const Source& source, const Effect& e)
 State apply(const Run& run, const Role& role, const Source& src, const Effect& e, BonusReport& out, const Conditions& env) {
     if (classify(e) == Group::explore) return State::exploration;
     if (e.inactive) return State::inactive;
-    if (!matches(tag(e, "selector.profession"), role.profession) ||
+    const auto sub = tag(e, "key");
+    const auto rank_tag = tag(e, "selector.enemy_level_type");
+    const int rank = rank_tag == "elite" ? 1 : rank_tag == "boss" ? 2 : 0;
+    const bool aura = sub == "rogue_3_relic_book_4" || sub == "rogue_3_relic_book_6";
+    if ((!aura && !matches(tag(e, "selector.profession"), role.profession)) ||
         !matches(tag(e, "selector.buildable"), role.position)) return State::mismatch;
+    const bool random = e.key == "layer_char_random_target_attribute";
     const bool by_layer = e.key.starts_with("layer_") || e.key == "level_init_cost_add_by_layer";
     for (const auto& [key, val] : e.strings) {
         if (key == "selector.profession" || key == "selector.buildable") continue;
+        if (key == "selector.enemy_level_type" && rank && sub.starts_with("enemy_") && sub.ends_with("_down")) continue;
         if (key == "selector.char" || key == "selector.sub_profession") {
             const auto& match = key == "selector.char" ? role.id : role.branch;
             if (match.empty()) return State::conditional;
@@ -83,7 +94,11 @@ State apply(const Run& run, const Role& role, const Source& src, const Effect& e
         }
         if (key == "stack_by_res" && by_layer) continue;
         if (key == "key" && (e.key.starts_with("global_buff_") || e.key == "char_ability_new")) continue;
-        if (key == "tile" && tag(e,"key") == "atk_up_locate_on_begin_tile") continue;
+        if (key == "tile" && (sub == "atk_up_locate_on_begin_tile" || sub == "rogue_4_finaldefense[end_tile]")) continue;
+        if (key == "tag" && (sub == "damage_scale[filter_tag]" || sub == "atk_scale[filter_tag]" ||
+            sub == "rogue_4_damage_scale[tag]")) continue;
+        if (key == "node" && sub == "rogue_5_character_in_candle_holder_common_buff") continue;
+        if (random && key == "effect") continue;
         return State::conditional;
     }
     const auto n = by_layer ? layers(run, src, e) : std::optional<int>(1);
@@ -116,18 +131,51 @@ State apply(const Run& run, const Role& role, const Source& src, const Effect& e
         auto it = e.numbers.find(name);
         return it == e.numbers.end() ? fallback : it->second;
     };
+    auto enabled = [&](const char* hint, bool fallback = false) {
+        auto it = env.enabled.find(src.id);
+        bool on = it != env.enabled.end() ? it->second : fallback;
+        if (!src.id.empty()) out.switches.try_emplace(src.id, BonusReport::Switch{hint, on});
+        return on;
+    };
+    auto stacks = [&](double maximum, int initial = 1) {
+        const int cap = int(std::clamp(maximum, 1., 999.));
+        if (cap > 1) out.stack_caps[src.id] = cap;
+        const auto it = env.stacks.find(src.id);
+        return std::clamp(it == env.stacks.end() ? initial : it->second, 1, cap);
+    };
+    if (k == "char_squad_attribute_mul" || k == "char_squad_attribute_add" || k == "char_squad_attribute_mul_ex") {
+        bool distinct = k.ends_with("_ex");
+        if (!enabled(distinct ? "出战职业数" : "出战编队中符合条件的人数")) return State::triggered;
+        int count = stacks(distinct ? 8 : 16);
+        for (auto& [attr, value] : values) {
+            if (!stats.contains(attr)) continue;
+            if (k.ends_with("_add")) out.attributes[attr].flat += value * count;
+            else out.attributes[attr].percent += value * count;
+        }
+        return State::counted;
+    }
+    if (random) {
+        if (!enabled("随机强化选中此干员")) return State::triggered;
+        for (auto attr : {"atk", "def", "max_hp"}) {
+            auto it = e.numbers.find(std::string("multiplier@") + attr);
+            if (it != e.numbers.end()) out.attributes[attr].percent += it->second * stacks(*n);
+        }
+        return State::counted;
+    }
     if (k == "global_buff_normal" || k == "char_ability_new") {
-        const auto name = tag(e, "key");
+        const auto& name = sub;
         if (name == "atk_up_on_skill_start" || name == "rogue_5_atk_up_when_skill_start[global]") {
-            if (name != "atk_up_on_skill_start" && !env.special_tile) return State::triggered;
+            if (!enabled(name == "atk_up_on_skill_start" ? "技能开启时的短时加攻" : "特殊地块上开启技能",
+                         name == "atk_up_on_skill_start" || env.special_tile)) return State::triggered;
             if (val("duration") <= 0) return State::conditional;
             out.opening.push_back({val("atk"), val("duration")});
             return State::timed;
         }
         if (name == "atk_up_on_skill_start[stacked]") {
-            const double cap = std::max(0., val("max_stack_cnt"));
-            out.stacked_atk += val("atk") * std::min<double>(std::max(1, env.uses), cap);
-            out.previous_atk += val("atk") * std::min<double>(std::max(0, env.uses - 1), cap);
+            if (!enabled("技能已开启，按使用次数叠加", true)) return State::triggered;
+            const int count = stacks(val("max_stack_cnt"), env.uses);
+            out.stacked_atk += val("atk") * count;
+            out.previous_atk += val("atk") * (count - 1);
             return State::timed;
         }
         if (name == "rogue_6_enemy_hp_savage" && val("max_hp") > 0) {
@@ -135,7 +183,7 @@ State apply(const Run& run, const Role& role, const Source& src, const Effect& e
             return State::timed;
         }
         if (name == "rogue_6_char_first_damage" && val("damage_scale") > 0) {
-            if (!env.fresh_enemy) return State::triggered;
+            if (!enabled("首次命中该目标", env.fresh_enemy)) return State::triggered;
             out.first_damage *= val("damage_scale");
             return State::timed;
         }
@@ -164,18 +212,118 @@ State apply(const Run& run, const Role& role, const Source& src, const Effect& e
                 if (val(attr)) out.attributes[std::string("field.") + attr].percent += stacks * val(attr);
             return State::counted;
         }
-        const std::map<std::string, bool> enabled{
-            {"atk_up_locate_on_begin_tile", env.on_spawn}, {"first_deploy_char_attri_up", env.first_deploy},
-            {"rogue_2_attr_up[evade]", env.evaded}, {"rogue_5_attr_up[evade]", env.evaded},
-            {"rogue_3_atk_speed_boost[when_take_dmg]", env.took_hit},
-            {"rogue_5_character_in_candle_holder_common_buff", env.candle},
-            {"atkup[blockjustone]", env.blocked == 1}, {"atkanddefup[blocktwoormore]", env.blocked >= 2},
-            {"atkspeedupandevade[blockthreeormore]", env.blocked >= 3}};
-        if (enabled.contains(name)) {
-            if (!enabled.at(name)) return State::triggered;
-            for (auto attr : {"atk", "max_hp", "def"})
-                if (val(attr)) out.attributes[std::string("field.") + attr].percent += val(attr);
-            if (val("attack_speed")) out.attributes["field.attack_speed"].flat += val("attack_speed");
+        if (name == "atk_up_when_atk_in_ammo_skill_state" || name == "ammo_skill_start_attri_up" ||
+            name == "add_remaining_ammo_by_max_ratio") {
+            if (!env.ammo_skills) return State::mismatch;
+            if (!enabled("弹药技能期间", true)) return State::triggered;
+            if (name == "atk_up_when_atk_in_ammo_skill_state") {
+                out.ammo_atk += val("atk");
+                out.ammo_limit += val("atk") * val("max_stack_cnt");
+            } else if (name == "ammo_skill_start_attri_up") {
+                out.ammo_speed += val("attack_speed");
+                out.ammo_seconds = std::max(out.ammo_seconds, val("duration"));
+            } else out.ammo_refill += val("ammo_add_ratio");
+            return State::timed;
+        }
+        if (name == "rogue_6_sniper_book" && val("duration") > 0) {
+            if (!enabled("技能开启时的短时加攻", true)) return State::triggered;
+            out.opening.push_back({val("atk"), val("duration")});
+            return State::timed;
+        }
+        if (name == "enemy_weak[levitateandmassloss]" ||
+            name == "rogue_4_enemy_weak[levitateunbalancemasslossenter]") {
+            if (!enabled("敌人进入易伤状态")) return State::triggered;
+            out.weak = std::max(out.weak, val("damage_scale"));
+            return State::counted;
+        }
+        if (name == "rogue_6_special_book_physics" || name == "rogue_6_special_book_magic") {
+            if (!enabled("目标处于对应脆弱状态")) return State::triggered;
+            auto& value = name.ends_with("magic") ? out.arts_weak : out.physical_weak;
+            value = std::max(value, val("damage_scale"));
+            return State::counted;
+        }
+        if (name == "enemy_damage_resistance[inf]") {
+            out.attributes["enemy.resist"].scale *= std::clamp(1 - val("damage_resistance"), 0., 1.);
+            return State::counted;
+        }
+        if (name == "enemy_damage_scale[ep]" || name.starts_with("enemy_take_element_damage_up")) {
+            if (name == "enemy_damage_scale[ep]") out.attributes["enemy.ep"].scale *= val("ep_damage_scale", 1);
+            else out.attributes["enemy.element"].scale *= val("damage_scale", 1);
+            return State::counted;
+        }
+        if (name == "rogue_1_damage_scale_by_distance" || name == "rogue_5_enemy_damage_scale_by_distance" ||
+            name == "rogue_6_damage_scale_by_distance") {
+            if (!enabled(name == "rogue_1_damage_scale_by_distance" ? "远距离，按最高增伤" : "近距离，按最高增伤"))
+                return State::triggered;
+            out.attributes["enemy.incoming"].scale *= 1 + val("damage_scale");
+            return State::counted;
+        }
+        if (name == "rogue_6_char_shield_damage_scale" || name == "damage_scale_magic_physical[when_block]" ||
+            name == "damage_scale[filter_tag]" || name == "rogue_4_damage_scale[tag]") {
+            bool block = name == "damage_scale_magic_physical[when_block]";
+            if (!enabled(block ? "目标正被自身阻挡" : name == "rogue_6_char_shield_damage_scale" ?
+                         "拥有屏障" : "命中指定类别的目标")) return State::triggered;
+            out.attributes[block ? "damage.block" : "damage.out"].scale *= val("damage_scale", 1);
+            return State::counted;
+        }
+        if (name == "rogue_6_sniper_book_2" || name == "atk_scale[filter_tag]") {
+            if (!enabled(name == "rogue_6_sniper_book_2" ? "攻击正前方直线目标" : "命中指定类别的目标"))
+                return State::triggered;
+            out.attributes["power.out"].scale *= val("atk_scale", 1);
+            return State::counted;
+        }
+        if (name == "rogue_5_next_atk_up[evade_or_block]") {
+            if (!enabled("闪避或抵挡后的下一击")) return State::triggered;
+            out.first_damage *= val("damage_scale", 1);
+            return State::timed;
+        }
+        if (name == "rogue_5_attack_speed_up_not_in_skill" || name == "rogue_1_attack_up_after_skill") {
+            if (!enabled("技能未开启期间累计")) return State::triggered;
+            const int n = stacks(val("max_stack_cnt"));
+            out.previous_atk += n * val("atk");
+            if (val("attack_speed")) out.attributes["field.speed_idle"].flat += val("attack_speed") * n;
+            return State::timed;
+        }
+        if (name == "rogue_2_hp_ratio_to_attr_add[atk]" || name == "rogue_2_hp_ratio_to_attr_add[attack_speed]" ||
+            name == "passive_hp_ratio_to_attr_add[atk]") {
+            if (!enabled(val("max_atk") > val("min_atk") ? "满血，取最高加成" : "低血量，取最高加成"))
+                return State::triggered;
+            out.attributes["field.atk"].percent += std::max(val("max_atk"), val("min_atk"));
+            out.attributes["field.attack_speed"].flat += std::max(val("max_attack_speed"), val("min_attack_speed"));
+            return State::counted;
+        }
+        static const Labels conditional{
+            {"atk_up_locate_on_begin_tile","部署在敌方出发点"}, {"first_deploy_char_attri_up","首位部署"},
+            {"rogue_2_attr_up[evade]","闪避后"}, {"rogue_2_attr_up_2[evade]","闪避后"},
+            {"rogue_5_attr_up[evade]","闪避后"}, {"rogue_3_atk_speed_boost[when_take_dmg]","受伤后"},
+            {"rogue_5_character_in_candle_holder_common_buff","伺烛客效果生效"},
+            {"atkup[blockjustone]","阻挡一个敌人"}, {"atkanddefup[blocktwoormore]","阻挡至少两个敌人"},
+            {"atkspeedupandevade[blockthreeormore]","阻挡至少三个敌人"},
+            {"rogue_5_get_atk_when_blocked[stack]","正在阻挡"}, {"rogue_5_attribute_up_when_take_damage","受伤叠层"},
+            {"rogue_6_char_kill_target[attack_speed]","击倒敌人后"}, {"rogue_6_relic_employ","应急干员"},
+            {"rogue_2_attr_up[limited]","处于限时强化"}, {"rogue_2_attr_up[limited][effect]","处于限时强化"},
+            {"rogue_5_attri_up_limit_game_time","战斗开场强化"}, {"rogue_6_relic_after_play_time","战斗开场强化"},
+            {"rogue_2_attribute_up_2[random_tile]","部署于强化地块"}, {"rogue_4_finaldefense[end_tile]","目标点上"},
+            {"attackspeedup[noallyinrange]","范围内无友军"}, {"attackspeedup[nocharinrange]","范围内无干员"},
+            {"rogue_2_attack_speed_up[no_ally_in_range]","范围内无友军"}, {"atkup[noallyinrange]","范围内无友军"},
+            {"rogue_2_attack_speed_up[life_point]","满足目标生命条件"}, {"rogue_4_attack_speed_up[life_point]","满足目标生命条件"},
+            {"rogue_3_rangedatkup","相邻干员数"}, {"rogue_3_rangedatkspeedup","相邻干员数"},
+            {"rogue_3_increasemaxhpwhenhavingshield","持有护盾"}, {"rogue_6_char_invisible_aura","隐匿强化生效"},
+            {"rogue_2_atk_up_on_output_damage[stack]","造成伤害叠层"}, {"rogue_4_special_hand[time]","部署时间叠层"},
+            {"rogue_4_pioneer_hand[skill]","技能叠层"}, {"rogue_6_caster_book","触发施法强化"},
+            {"rogue_3_relic_book_4","在场近卫数"}, {"rogue_3_relic_book_6","在场狙击数"}
+        };
+        if (auto it = conditional.find(name); it != conditional.end()) {
+            if (!enabled(it->second)) return State::triggered;
+            const double cap = name == "rogue_3_rangedatkup" || name == "rogue_3_rangedatkspeedup" ?
+                4 : val("max_stack_cnt", val("max_valid_stack_cnt", 1));
+            const int count = stacks(cap);
+            for (auto attr : {"atk", "max_hp", "def"}) {
+                const double value = val(attr) + (std::string_view(attr) == "atk" ? val("each_atk") : 0);
+                if (value) out.attributes[std::string("field.") + attr].percent += count * value;
+            }
+            for (auto attr : {"attack_speed", "block_cnt", "magic_resistance"})
+                if (val(attr)) out.attributes[std::string("field.") + attr].flat += count * val(attr);
             if (val("one_minus_status_resistance"))
                 out.attributes["one_minus_status_resistance"].percent += val("one_minus_status_resistance");
             return State::counted;
@@ -201,8 +349,9 @@ State apply(const Run& run, const Role& role, const Source& src, const Effect& e
         out.attributes[key].flat += v;
     } else if (k == "global_buff_normal" && key == "enemy_" + field + "_down" &&
                other.contains(key)) {
-        if (field == "attack_speed") out.attributes[key].flat += v;
-        else out.attributes[key].percent += v;
+        auto& stat = rank ? out.ranked[rank][field] : out.attributes[key];
+        if (field == "attack_speed") stat.flat += v;
+        else stat.percent += v >= 1 ? v - 1 : v;
     } else {
         return State::conditional;
     }

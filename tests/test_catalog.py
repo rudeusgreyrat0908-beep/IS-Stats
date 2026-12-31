@@ -5,7 +5,7 @@ import unittest
 from collections import Counter
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "is_stats"))
-from export_catalog import enemy, stage_enemies, description
+from export_catalog import enemy, stage_enemies, description, skill_details
 
 
 def field(value, defined=True):
@@ -52,6 +52,15 @@ class CatalogTests(unittest.TestCase):
         text = {"description": "<@ba.vup>{attack@times}</> hits at {atk:0%} DEF -{-def:0%}"}
         self.assertEqual(description(text, {"attack@times": 5, "atk": 1.1, "def": -.7}),
                          "5 hits at 110% DEF -70%")
+
+    def test_multi_hit_and_unlock(self):
+        skill = {"initialUnlockCond": {"phase": 2, "level": 1}}
+        data = {"description": "攻击造成两次伤害，装有{attack@trigger_time}发弹药，每次攻击消耗2发"}
+        self.assertEqual(skill_details(skill, data, {"attack@trigger_time": 32}), (2, 2, 1, 32, 2, 0))
+        data = {"description": "攻击范围内至多攻击3名敌人，装有8发弹药"}
+        self.assertEqual(skill_details({}, data, {"attack@trigger_time": 8, "attack@another_trigger_time": 20}),
+                         (1, 0, 1, 8, 1, 20))
+        self.assertEqual(skill_details({}, {"description": "攻击变为5连射"}, {})[0], 5)
 
     def test_missing_level(self):
         self.ref["level"] = 5

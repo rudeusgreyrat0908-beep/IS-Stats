@@ -1,5 +1,5 @@
 #include "../plugins/is_stats/model.h"
-#include "../plugins/is_stats/theory.h"
+#include "../plugins/is_stats/damage.h"
 #include <cstdio>
 #include <stdexcept>
 
@@ -207,10 +207,142 @@ void test_catalog() {
     }
 }
 
+void test_depth_and_switches() {
+    Run run;
+    locate(run, "zone_sky_1", "focus");
+    locate(run, "zone_portal_normal_2_1", "map");
+    CHECK(!run.floor);
+    locate(run, "zone_4_1", "trace");
+    locate(run, "zone_3", "previous");
+    CHECK(run.floor == 4 && run.floor_source == "trace");
+    CHECK(map_floor("zone_6_b") == 6 && map_floor("zone_42") == 0);
+    CHECK(stage_floor({"rogue_5","ro5_e_5_13"}) == 5);
+    CHECK(stage_floor({"rogue_5","ro5_sv_2_b"}) == 0);
+    CHECK(stage_floor({"rogue_5","ro5_sv_2_b_dlc1"}) == 6);
+    CHECK(stage_floor({"rogue_6","ro6_t_8_b"}) == 0);
+    CHECK(stage_floor({"rogue_6","ro6_b_4"}) == 0);
+
+    run.sources = {
+        {"a","", "", 1, {{"char_attribute_mul",{{"atk",.2}}},
+            {"global_buff_normal",{{"atk",.5}},{{"key","rogue_2_attr_up[evade]"}}}}},
+        {"b","", "", 1, {{"global_buff_normal",{{"atk",.8}},{{"key","rogue_2_attr_up[evade]"}}}}},
+        {"c","", "", 1, {{"global_buff_normal",{{"attack_speed",50}},{{"key","rogue_5_attr_up[evade]"},
+            {"selector.profession","TANK"}}}}},
+        {"d","", "", 1, {{"global_buff_normal",{{"damage_scale",1.3}},{{"key","enemy_weak[levitateAndMassLoss]"}}},
+            {"global_buff_stack_base_one",{{"damage_scale",1.35}},{{"key","enemy_damage_scale[phy]"}}}}},
+        {"e","", "", 1, {{"char_attribute_add",{{"attack_speed",54}}}}},
+        {"f","", "", 1, {{"global_buff_normal",{{"atk",.05},{"max_stack_cnt",40}},{{"key","atk_up_on_skill_start[stacked]"}}}}}
+    };
+    Role sniper{"sniper","ranged"};
+    auto rep = calculate(run, sniper);
+    CHECK(rep.switches.size() == 4 && !rep.switches.contains("c"));
+    CHECK(!rep.switches.at("a").on && rep.switches.at("f").on);
+    CHECK(near(rep.get("atk").percent, .2) && near(rep.get("field.atk").percent, 0));
+    CHECK(near(rep.vulnerability(0), 1.35) && near(rep.vulnerability(1), 1));
+    Conditions env;
+    env.enabled = {{"a",true},{"b",false},{"d",true},{"f",false}};
+    rep = calculate(run, sniper, env);
+    CHECK(near(rep.get("atk").percent, .2) && near(rep.get("field.atk").percent, .5));
+    CHECK(near(rep.stacked_atk, 0) && near(rep.vulnerability(0), 1.35 * 1.3));
+    CHECK(near(rep.vulnerability(1), 1.3));
+    Scenario sc;
+    sc.atk = 100; sc.haste = 8;
+    CHECK(near(speed_ratio(sc, rep), 1.5));
+    CHECK(near(solve(sc, {}, rep, true).per_hit, 100 * 1.2 * 1.5 * 1.35 * 1.3));
+    env.enabled["b"] = true;
+    env.enabled["f"] = true; env.stacks["f"] = 45;
+    rep = calculate(run, sniper, env);
+    CHECK(near(rep.get("field.atk").percent, 1.3) && near(rep.stacked_atk,2));
+}
+
+void test_chen(const Catalog& c) {
+    const auto& p = c.ops.at("char_1013_chen2");
+    Operator op;
+    op.level = 90; op.phase = 2; op.potential = 1;
+    op.trust = 50; op.skill_index = 2; op.skill_rank = 9;
+    op.ranks = {7,8,10}; op.skills_read = true;
+    Training t(c,p,&op);
+    CHECK(t.base.atk == 853 && t.ammo && near(t.base.spare_shot, .20));
+    auto rows = compare_skills(p,t,{});
+    CHECK(rows.size() == 4 && rows[1].rank == 7 && rows[2].rank == 9 && rows[3].rank == 10);
+    CHECK(near(rows[1].hit, 853 * 1.7 * 1.5));
+    CHECK(near(rows[1].interval, 64./30) && near(rows[1].dps, rows[1].hit * 30 / 64));
+    CHECK(rows[1].ammo == 4 && near(rows[1].total, rows[1].volley * 5));
+    CHECK(rows[2].ammo == 8 && rows[2].charged == 20);
+    CHECK(rows[3].hits == 2 && near(rows[3].hit, 2559) && near(rows[3].volley, 5118));
+    CHECK(near(rows[3].dps, 5118 * 30. / 64) && near(rows[3].total, 5118 * 20));
+    op.skill_rank = 10; op.ranks = {10,10,10};
+    rows = compare_skills(p,Training(c,p,&op),{});
+    CHECK(near(rows[2].hit, 2303.1) && near(rows[2].dps, 2303.1 * 30 / 64));
+    CHECK(near(rows[1].dps, 2559 * 30. / 64));
+    std::printf("Chen E2 90 M3 / 0 DEF: S1 %.2f %.2f, S2 %.2f %.2f, S3 %.2f x2 %.2f\n",
+                rows[1].hit, rows[1].dps, rows[2].hit, rows[2].dps, rows[3].hit, rows[3].dps);
+    op.module = "uniequip_002_chen2"; op.module_level = 3;
+    auto x = Training(c,p,&op);
+    CHECK(near(x.base.spare_shot, .25) && near(compare_skills(p,x,{})[1].hit, 913 * 2 * 1.6));
+    op.module = "uniequip_003_chen2";
+    auto y = Training(c,p,&op);
+    rows = compare_skills(p,y,{});
+    CHECK(near(rows[0].hit, 953 * 1.15 * 1.5));
+    CHECK(near(rows[1].hit, 953 * 2.28 * 1.5) && near(rows[1].interval, 58./30));
+    op.phase = 1; op.level = 80; op.ranks = {7,7,0}; op.skill_rank = 7;
+    auto e1 = Training(c,p,&op);
+    CHECK(!e1.module && compare_skills(p,e1,{}).size() == 3);
+    op.ranks = {}; op.skills_read = false;
+    rows = compare_skills(p,Training(c,p,&op),{});
+    CHECK(rows.size() == 2 && rows[1].slot == 2 && rows[1].rank == 7);
+    op.skill_rank = 0; op.ranks = {4,0,0}; op.phase = 0;
+    CHECK(compare_skills(p,Training(c,p,&op),{}).size() == 2);
+    BonusReport magazine;
+    magazine.ammo_atk = .02; magazine.ammo_limit = .6;
+    magazine.ammo_seconds = 15; magazine.ammo_speed = 100;
+    auto buffed = compare_skills(p,t,magazine);
+    CHECK(buffed[1].interval < 2 && buffed[1].dps > rows[1].dps);
+    CHECK(buffed[3].volley > buffed[3].hit * 2);
+    CHECK(buffed[2].charged_dps > 0 && !near(buffed[2].charged_dps, buffed[2].dps));
+    Run run;
+    run.sources.push_back({"ammo","", "", 1, {
+        {"global_buff_normal",{{"attack_speed",100},{"duration",15}},{{"key","ammo_skill_start_attri_up"}}},
+        {"global_buff_normal",{{"attack_speed",10}},{{"key","enemy_attack_speed_down"},{"selector.enemy_level_type","ELITE"}}},
+        {"global_buff_normal",{{"damage_resistance",.2}},{{"key","enemy_damage_resistance[inf]"}}},
+        {"global_buff_normal",{{"max_hp",1.25}},{{"key","enemy_max_hp_down"},{"selector.enemy_level_type","BOSS"}}}}});
+    auto r = calculate(run, p.role);
+    CHECK(r.ammo_speed == 100 && r.switches.at("ammo").on);
+    CHECK(near(r.enemy_stat(1,"attack_speed").apply(100), 110));
+    Enemy boss;
+    boss.max_hp = 800; boss.rank = 2;
+    CHECK(near(preview(boss,{},0,r).hp,1000));
+    boss.rank = 1;
+    CHECK(near(preview(boss,{},0,r).hp,800));
+    Conditions options;
+    options.enabled["ammo"] = false;
+    r = calculate(run, p.role, options);
+    CHECK(r.ammo_speed == 0 && near(compare_skills(p,t,r)[1].hit, 853 * 1.7 * 1.5 * .8));
+    options.ammo_skills = false;
+    CHECK(calculate(run, p.role, options).switches.empty());
+}
+
 void verify_local(const wchar_t* path) {
     Catalog c;
     c.load(std::filesystem::path(path));
     CHECK(c.error.empty());
+    test_chen(c);
+    size_t ranks = 0, slots = 0;
+    for (const auto& [id, profile] : c.ops) {
+        Training sample(c,profile,nullptr);
+        for (auto& ref : profile.references) {
+            auto row = skill_line(profile, sample, ref, {}, {});
+            CHECK(std::isfinite(row.hit) && std::isfinite(row.dps) && row.dps >= 0 && row.hit >= 0);
+            ++ranks;
+        }
+        auto all = compare_skills(profile,sample,{});
+        for (auto& line : all) {
+            if (!line.slot) continue;
+            ++slots;
+            CHECK(!line.missing && line.slot <= 3 && line.rank > 0);
+        }
+    }
+    std::printf("IS Stats: %zu skill levels, %zu slots checked\n", ranks, slots);
     Run run;
     run.topic = "rogue_5";
     auto hp = [&](const char* id, const char* key) {
@@ -285,6 +417,7 @@ int wmain(int argc, wchar_t** argv) {
     try {
         test_filters();
         test_scenarios();
+        test_depth_and_switches();
         test_theory();
         test_catalog();
         if (argc == 2) verify_local(argv[1]);

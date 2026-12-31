@@ -6,17 +6,19 @@ Windows x64 的 [ArkFramework](https://github.com/wuyu8512/ArkFramework) 插件�
 
 | 版本 | 安装包 | 内容 |
 | --- | --- | --- |
+| [0.4.0](https://github.com/rudeusgreyrat0908-beep/IS-Stats/tree/release/0.4.0) | [Windows x64](releases/IS-Stats-0.4.0-win64.zip) | 自动按练度列出各技能 DPH 和 DPS、条件藏品开关、攻速倍率与易伤、自动识别层数 |
 | [0.3.0](https://github.com/rudeusgreyrat0908-beep/IS-Stats/tree/release/0.3.0) | [Windows x64](releases/IS-Stats-0.3.0-win64.zip) | 藏品分类、练度及模组、零甲零抗 DPS 对比、洞内与居民作战预览 |
 | [0.2.0](https://github.com/rudeusgreyrat0908-beep/IS-Stats/tree/release/0.2.0) | [Windows x64](releases/IS-Stats-0.2.0-win64.zip) | 理论 DPS、节点预览、藏品效果说明及在场血量 |
 | [0.1.0](https://github.com/rudeusgreyrat0908-beep/IS-Stats/tree/release/0.1.0) | [Windows x64](releases/IS-Stats-0.1.0-win64.zip) | 初版，含伤害事件统计和分段计时 |
 
-### 使用 0.3.0
+### 使用 0.4.0
 
 1. 把安装包解压到已安装 ArkFramework 的目录，保留上游的 `damage_meter.dll` 以提供游戏线程调度。
-2. 首次安装或从 0.2 升级时，按[说明](plugins/is_stats/README.md)用附带的 `export_catalog.py` 从本机 ArkStudio 数据生成 `is_stats.tsv`。公开包不包含客户端资料和账号数据。
-3. 打开「集成战略 / 战局分析」。在「理论 DPS」中展开「本局干员对比」。选中战斗后保持节点详情打开，或筛选「洞内作战」「居民作战」手选关卡，点击敌人可带入试算。
+2. 首次安装或从旧版升级时，按[说明](plugins/is_stats/README.md)用附带的 `export_catalog.py` 从本机 ArkStudio 数据生成 V4 版 `is_stats.tsv`。公开包不包含客户端资料和账号数据。
+3. 在「集成战略 / 战局分析」顶部选择干员，直接查看各个已解锁技能的理论单段伤害、单次合计和 DPS。试算条件藏品时可在表格下方勾选。支持搜索「火陈」。
+4. 选中战斗后保持节点详情打开，层数自动识别。需要层数修正且没有可靠来源时可手填。点击敌人可查看对该目标的理论输出。
 
-节点血量为战前估算。正式客户端的地图自动识别仍待完整实测。部分技能可载入预设，复杂机制需手动调整。第三方框架有账号风险，请在离线或获授权环境中使用。
+带星号的技能按通用参数估算，特殊机制可能有误差。战前生命值为估算，正式客户端各类特殊节点的自动读取仍需更多实测。第三方框架有账号风险，请在离线或获授权环境中使用。
 
 ### 从源码构建
 

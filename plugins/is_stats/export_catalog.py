@@ -100,6 +100,22 @@ def description(level, params):
     return result[:850] or "—"
 
 
+def skill_details(skill, entry, p):
+    """Keep unlock conditions and ammo separate from duration and ordinary hit count."""
+    unlock = skill.get("initialUnlockCond") or {}
+    text = description(entry, p)
+    ammo = int(p.get("attack@trigger_time") or p.get("trigger_time") or 0) if "弹药" in text else 0
+    cost = re.search(r"每次攻击消耗(\d+)发", text)
+    pellets = re.search(r"攻击(?:变为|造成)([二两三四五六七八九]|\d+)(?:连射|次伤害|连击)", text)
+    hits = int(p.get("attack@times") or p.get("times") or 1)
+    if pellets:
+        n = pellets[1]
+        hits = int(n) if n.isdigit() else "一二三四五六七八九".index(n.replace("两", "二")) + 1
+    return (max(1, hits), unlock.get("phase") or 0, unlock.get("level") or 1,
+            max(0, ammo), int(cost[1]) if cost else 1,
+            int(p.get("attack@another_trigger_time") or 0) if ammo else 0)
+
+
 def operators(chars, favor, skills, equips=None, equip_info=None):
     modules = {}
     for mid, cfg in (equip_info or {}).get("equipDict", {}).items():
@@ -152,7 +168,7 @@ def operators(chars, favor, skills, equips=None, equip_info=None):
                        sp.get("spType") or 0, sp.get("spCost") or 0, sp.get("initSp") or 0,
                        entry.get("duration") or 0, p.get("atk") or 0, p.get("attack_speed") or 0,
                        p.get("base_attack_time") or 0, p.get("attack@atk_scale", p.get("atk_scale")) or 1,
-                       int(p.get("attack@times", p.get("times")) or 1))
+                       *skill_details(skill, entry, p))
                 if not simple:
                     continue
                 offset = p.get("base_attack_time", 0)
@@ -191,7 +207,7 @@ def export(path):
             print("\t".join(map(fmt, row)), file=file)
             totals[row[0]] += 1
 
-        print("IS_STATS_V3", file=file)
+        print("IS_STATS_V4", file=file)
         for row in operators(table("character_table"), table("favor_table"), table("skill_table"),
                              table("battle_equip_table"), table("uniequip_table")):
             write(row)

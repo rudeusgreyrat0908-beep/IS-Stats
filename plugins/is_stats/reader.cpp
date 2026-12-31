@@ -248,6 +248,7 @@ struct View {
         const auto displayed = custom ? active : r.string(r.call(view.get(), "get_cacheStageId"));
         if (!active.empty() && !displayed.empty() && active != displayed) return false;
         run.focus = !displayed.empty() ? displayed : !active.empty() ? active : id;
+        run.focus_zone = text(model.get(), "zoneId");
         Root info(r, field(model.get(), "detailInfo"));
         each(field(info.get(), "battleList"), [&](void* value) {
             auto key = r.string(value);
@@ -265,6 +266,26 @@ struct View {
                 focus_view(run, "Torappu.UI.Roguelike.RL06", "RL06FocusViewPlugin", true)) return;
         } catch (const std::exception&) { /* Try the shared view on other client versions. */ }
         focus_view(run, "Torappu.UI.Roguelike", "RoguelikeFocusView", false);
+    }
+
+    void skill_levels(void* row, Operator& op) {
+        const int base = r.get<int>(row, "mainSkillLvl");
+        Root skills(r, r.call(row, "GetCurSkills"));
+        if (!skills.get() || base < 1 || base > 10) return;
+        const int count = std::min(3, r.count(skills.get()));
+        std::array<int, 3> ranks{};
+        for (int i = 0; i < count; ++i) {
+            Root skill(r, r.at(skills.get(), i));
+            if (!skill.get() || !r.get<bool>(skill.get(), "unlock")) continue;
+            const int master = op.phase >= 2 ? std::clamp(r.get<int>(skill.get(), "specializeLevel"), 0, 3) : 0;
+            ranks[i] = std::min(op.phase < 1 ? 4 : op.phase < 2 ? 7 : 10, base + master);
+            if (i + 1 == op.skill_index && !op.skill_rank) {
+                op.skill = text(skill.get(), "skillId");
+                op.skill_rank = ranks[i];
+            }
+        }
+        op.ranks = ranks;
+        op.skills_read = count > 0;
     }
 
     void training(Run& run, void* row, Operator& op) {
@@ -288,17 +309,8 @@ struct View {
             return;
         }
         op.favor = r.get<int>(row, "favorPoint");
-        const int base = r.get<int>(row, "mainSkillLvl");
         op.skill_index = r.unbox<int>(r.call(row, "GetDefaultSkillIndex")) + 1;
-        int index = 0;
-        each(r.call(row, "GetCurSkills"), [&](void* skill) {
-            if (++index > 3 || !r.get<bool>(skill, "unlock")) return;
-            op.ranks[index - 1] = std::clamp(base + r.get<int>(skill, "specializeLevel"), 1, 10);
-            if (index == op.skill_index) {
-                op.skill = text(skill, "skillId");
-                op.skill_rank = op.ranks[index - 1];
-            }
-        });
+        skill_levels(row, op);
         Root tmpl(r, field(row, "currentTmpl"));
         Root fallback(r, tmpl.get() ? nullptr : r.string_new(op.id.c_str()));
         void* key = tmpl.get() ? tmpl.get() : fallback.get();
@@ -307,6 +319,70 @@ struct View {
             op.module = eq;
             op.module_level = r.unbox<int>(r.call(row, "GetCurEquipLevel", {key}));
         }
+    }
+
+    // Resolve zone keys through the active map, then walk the actual path
+    // backwards for side areas. Never derive depth from a sky/portal suffix.
+    void location(Run& run, void* current) {
+        locate(run, run.focus_zone, "所选区域");
+        if (run.floor) return;
+        Root zones(r, field(field(current, "map"), "zones"));
+        Root player(r, field(current, "player"));
+        Root cursor(r, field(player.get(), "cursor"));
+        if (!zones.get() || !player.get()) return;
+        r.method(r.checked_class(zones.get()), "get_Item", 1, {"System.Int32"});
+        auto visit = [&](int index, const char* source) {
+            void* zone = nullptr;
+            if (r.unbox<bool>(r.call(zones.get(), "TryGetValue", {&index, &zone})) && zone) {
+                Root hold(r, zone);
+                locate(run, text(hold.get(), "id"), source);
+            }
+        };
+        int last = -1;
+        if (cursor.get()) {
+            last = r.get<int>(cursor.get(), "zone");
+            visit(last, "当前地图");
+        }
+        if (run.floor) return;
+        Root trace(r, field(player.get(), "trace"));
+        if (!trace.get()) return;
+        const int total = r.count(trace.get());
+        for (int i = total - 1; !run.floor && i >= std::max(0, total - 128); --i) {
+            Root step(r, r.at(trace.get(), i));
+            if (!step.get()) continue;
+            int index = r.get<int>(step.get(), "zone");
+            if (index == last) continue;
+            visit(index, "探索路径");
+            last = index;
+        }
+    }
+
+    void context(Run& run, void* current, void* game) {
+        try { run.started = r.get<std::int64_t>(game, "start"); }
+        catch (const std::exception&) {}
+        try { run.grade = r.get<int>(game, "modeGrade"); }
+        catch (const std::exception&) { warn(run.warning, "未读到难度"); }
+        try { location(run, current); }
+        catch (const std::exception&) { /* Stage ID or manual depth can still be used. */ }
+    }
+
+    // The battle deck only has the equipped skill. Join the matching run's
+    // troop for the other slots without replacing battle attributes or relics.
+    void battle_context(Run& run) {
+        Root player(r, r.singleton(r.find("Torappu", "PlayerData")));
+        Root model(r, r.call(player.get(), "get_data"));
+        Root current(r, field(field(model.get(), "rlv2"), "current"));
+        Root game(r, field(current.get(), "game"));
+        if (run.topic.empty() || run.topic != text(game.get(), "theme")) return;
+        context(run, current.get(), game.get());
+        dictionary(field(field(current.get(), "troop"), "chars"), [&](void* row) {
+            auto it = run.roster.find(text(row, "charId"));
+            if (it == run.roster.end()) return;
+            auto& op = it->second;
+            if (op.phase != r.get<int>(row, "evolvePhase") || op.level != r.get<int>(row, "level")) return;
+            try { skill_levels(row, op); }
+            catch (const std::exception& ex) { warn(run.warning, ex.what()); }
+        });
     }
 
     Run inventory() {
@@ -319,15 +395,7 @@ struct View {
         if (run.topic.empty()) return run;
         try { focused_stage(run); }
         catch (const std::exception& ex) { warn(run.warning, "自动识别节点不可用，可手选关卡"); }
-        try { run.grade = r.get<int>(game.get(), "modeGrade"); }
-        catch (const std::exception& ex) { warn(run.warning, "未读到难度"); }
-        try {
-            Root cursor(r, field(field(current.get(), "player"), "cursor"));
-            if (cursor.get()) {
-                const auto zone = r.get<int>(cursor.get(), "zone");
-                if (zone >= 1 && zone <= 7) run.floor = zone;
-            }
-        } catch (const std::exception&) { /* Manual floor remains available. */ }
+        context(run, current.get(), game.get());
         if (run.topic == "rogue_6") {
             try {
                 Root box(r, field(field(current.get(), "module"), "scrap"));
@@ -471,6 +539,8 @@ Snapshot Reader::sample() {
                 out.run = view.battle_run(mode.get());
                 try { view.deck(out.run, controller.get()); }
                 catch (const std::exception& ex) { warn(out.error, ex.what()); }
+                try { view.battle_context(out.run); }
+                catch (const std::exception& ex) { warn(out.run.warning, ex.what()); }
                 out.run.level_id = r.string(r.call(controller.get(), "get_levelId"));
             } catch (const std::exception& ex) { warn(out.error, ex.what()); }
         }

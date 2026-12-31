@@ -33,6 +33,7 @@ struct Reference {
     Skill skill;
     int recovery;
     std::string description;
+    int phase = -1, level = 1, ammo = 0, cost = 1, charged = 0;
 };
 
 struct Flat { double atk = 0, speed = 0; };
@@ -132,7 +133,7 @@ struct Catalog {
         std::string line;
         std::size_t bytes = 0;
         int enemies = 0;
-        if (!std::getline(in, line) || (line != "IS_STATS_V2" && line != "IS_STATS_V3")) throw std::runtime_error("header");
+        if (!std::getline(in, line) || (line != "IS_STATS_V2" && line != "IS_STATS_V3" && line != "IS_STATS_V4")) throw std::runtime_error("header");
         while (std::getline(in, line)) {
             bytes += line.size() + 1;
             if (bytes > 16 * 1024 * 1024 || line.size() > 4096) throw std::runtime_error("size");
@@ -162,12 +163,18 @@ struct Catalog {
                 if (integer(7) < 1 || number(10) <= 0 || number(11) <= 0) throw std::runtime_error("panel");
                 op.phases[integer(6)] = {integer(7), number(8), number(9), number(10), number(11),
                                          number(12), number(13)};
-            } else if (f.size() == 15 && f[0] == "R") {
+            } else if ((f.size() == 15 || f.size() == 20) && f[0] == "R") {
                 auto& ref = result.ops.at(f[1]).references.emplace_back();
                 ref.skill = {integer(2), f[4], integer(3), number(10), number(13), integer(14),
                              number(12), number(9), number(7), number(8), number(11)};
                 ref.recovery = integer(6);
                 ref.description = f[5];
+                if (f.size() == 20) {
+                    ref.phase = integer(15); ref.level = integer(16);
+                    ref.ammo = integer(17); ref.cost = integer(18); ref.charged = integer(19);
+                    if (ref.phase > 2 || ref.cost < 1 || ref.ammo > 10000 || ref.charged > 10000)
+                        throw std::runtime_error("skill");
+                }
             } else if (f.size() == 5 && f[0] == "P") {
                 result.ops.at(f[1]).potential[integer(2)] = {number(3), number(4)};
             } else if (f.size() == 8 && f[0] == "M") {

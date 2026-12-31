@@ -3,6 +3,7 @@
 #include <imgui.h>
 #include <cstdio>
 #include <set>
+#include <string_view>
 
 namespace ark::is_stats {
 namespace {
@@ -84,100 +85,30 @@ void detail(const Source& source, const std::vector<State>& states) {
     ImGui::TreePop();
 }
 
-void conditions(const Run& run, Conditions& c) {
-    if (run.sources.empty() || !ImGui::TreeNode("藏品触发条件与资源")) return;
-    ImGui::SetNextItemWidth(105);
-    ImGui::SliderInt("第几次开技能", &c.uses, 1, 40, "%d", ImGuiSliderFlags_AlwaysClamp);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(90);
-    ImGui::SliderInt("阻挡数", &c.blocked, 0, 6, "%d", ImGuiSliderFlags_AlwaysClamp);
-    ImGui::Checkbox("首次命中", &c.fresh_enemy);
-    ImGui::SameLine(); ImGui::Checkbox("首位部署", &c.first_deploy);
-    ImGui::SameLine(); ImGui::Checkbox("敌方出发点", &c.on_spawn);
-    ImGui::Checkbox("闪避增益中", &c.evaded);
-    ImGui::SameLine(); ImGui::Checkbox("受击增益中", &c.took_hit);
-    ImGui::SameLine(); ImGui::Checkbox("伺烛客", &c.candle);
-    ImGui::SameLine(); ImGui::Checkbox("化境开技", &c.special_tile);
-    if (run.topic == "rogue_6") {
-        auto resource = [](const char* key, std::optional<int> amount, int& value) {
-            if (amount) ImGui::Text("%s %d", key, *amount);
-            else {
-                ImGui::SetNextItemWidth(90);
-                ImGui::InputInt(key, &value);
-                value = std::clamp(value, 0, 100000);
-            }
-        };
-        resource("零件", run.scrap, c.scrap);
-        ImGui::SameLine(); resource("估值", run.scrap_value, c.value);
-        ImGui::SameLine(); resource("空位", run.scrap && run.scrap_limit ?
-            std::optional<int>(*run.scrap_limit - *run.scrap) : std::nullopt, c.free_slots);
-    }
-    ImGui::TextWrapped("只影响持有且适用于该干员的词条。勾选状态按全程保持计算，限时开技加攻按实际命中帧计算。");
-    ImGui::TreePop();
-}
-
-struct Loadout {
-    int phase, level, trust, potential, module;
-    Scenario input;
-    const Skill* skill = nullptr;
-
-    Loadout(const Catalog& catalog, const Profile& p, const Operator* op) {
-        phase = op && p.phases.contains(op->phase) ? op->phase : p.phases.rbegin()->first;
-        level = op && op->level > 0 ? op->level : p.phases.at(phase).level;
-        trust = op && op->trust >= 0 ? op->trust :
-                op && op->favor >= 0 ? catalog.favor(op->favor) : 50;
-        potential = op && op->potential ? op->potential : 1;
-        module = -1;
-        if (op) for (int i = 0; i < int(p.modules.size()); ++i) {
-            const auto& m = p.modules[i];
-            if (m.id == op->module && m.level == op->module_level) module = i;
+void switches(const Run& run, const BonusReport& report, Conditions& choices) {
+    if (report.switches.empty()) return;
+    ImGui::SeparatorText("条件藏品 · 勾选计入当前干员");
+    std::set<std::string> listed;
+    for (auto& src : run.sources) {
+        auto found = report.switches.find(src.id);
+        if (found == report.switches.end() || !listed.insert(src.id).second) continue;
+        ImGui::PushID(src.id.c_str());
+        auto on = found->second.on;
+        if (ImGui::Checkbox(src.name.empty() ? src.id.c_str() : src.name.c_str(), &on))
+            choices.enabled[src.id] = on;
+        if (ImGui::IsItemHovered() && !src.usage.empty()) ImGui::SetTooltip("%s", src.usage.c_str());
+        auto cap = report.stack_caps.find(src.id);
+        if (on && cap != report.stack_caps.end()) {
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(95);
+            int& n = choices.stacks.try_emplace(src.id, 1).first->second;
+            ImGui::InputInt("层##stack", &n);
+            n = std::clamp(n, 1, cap->second);
         }
-        auto& r = p.role;
-        input.type = r.profession == "caster" || (r.profession == "support" &&
-            r.branch != "craftsman" && r.branch != "supportiveranger") ||
-            r.branch == "artsfghter" || r.branch == "incantationmedic" ? 1 : 0;
-        if (module >= 0 && (phase < 2 || level < p.modules[module].unlock)) module = -1;
-        input.training(p, phase, level, trust, potential, module >= 0 ? &p.modules[module] : nullptr);
-        if (op) for (const auto& k : p.skills) {
-            if (k.index == op->skill_index && k.rank == op->skill_rank) {
-                skill = &k;
-                input.preset(k);
-                break;
-            }
-        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("  %s", found->second.hint.c_str());
+        ImGui::PopID();
     }
-};
-
-std::string compare_roster(const Catalog& catalog, const Run& run, const Conditions& triggers,
-                           const std::string& selected) {
-    if (run.roster.empty() || !ImGui::TreeNode("本局干员对比 · 0 甲 0 抗")) return {};
-    std::string chosen;
-    ImGui::TextWrapped("按本局练度和藏品比较对地单体伤害。点击干员可查阅技能，表内只列有对应预设的技能期 DPS。");
-    if (table("roster", {"干员", "精英 / 等级", "潜能", "已选技能", "普攻 DPS", "技能期 DPS"})) {
-        for (const auto& [id, op] : run.roster) {
-            auto item = catalog.ops.find(id);
-            if (item == catalog.ops.end() || op.level <= 0 || !item->second.phases.contains(op.phase)) continue;
-            const auto& p = item->second;
-            Loadout load(catalog, p, &op);
-            auto buffs = calculate(run, p.role, triggers);
-            auto normal = solve(load.input, {}, buffs, false);
-            ImGui::PushID(id.c_str());
-            ImGui::TableNextColumn();
-            if (ImGui::Selectable(p.name.c_str(), id == selected, ImGuiSelectableFlags_SpanAllColumns))
-                chosen = id;
-            cell("精%d / %d", load.phase, load.level);
-            cell("%d", load.potential);
-            if (op.skill_rank > 0) cell("S%d Lv.%d", op.skill_index, op.skill_rank);
-            else cell("%s", "普攻");
-            cell("%.1f", normal.dps);
-            if (load.skill) cell("%.1f", window(load.input, {}, buffs).dps);
-            else cell("%s", op.skill_rank > 0 ? "查看技能" : "—");
-            ImGui::PopID();
-        }
-        ImGui::EndTable();
-    }
-    ImGui::TreePop();
-    return chosen;
 }
 
 void live_stats(const Operator& op) {
@@ -208,44 +139,63 @@ void Panel::choose_stage(int index) {
     if (stage != index) {
         stage = index;
         row = -1;
+        floor = 0;
+        floor_source.clear();
+        manual_floor = false;
         target = 0;
         extra_hp = 100;
         enemy_search[0] = 0;
     }
 }
 
-void Panel::load_profile(const Profile& p) {
-    const auto& frame = p.phases.at(phase);
-    level = std::clamp(level, 1, frame.level);
-    if (module >= 0 && (phase < 2 || level < p.modules.at(module).unlock)) module = -1;
-    input.training(p, phase, level, trust, potential, module >= 0 ? &p.modules.at(module) : nullptr);
-}
-
-void Panel::choose_skill(const Skill& s) {
-    input.preset(s);
-    if (catalog.ops.contains(selected)) {
-        auto& refs = catalog.ops.at(selected).references;
-        for (int i = 0; i < int(refs.size()); ++i)
-            if (refs[i].skill.index == s.index && refs[i].skill.rank == s.rank) reference = i;
+void Panel::resolve_floor(const Run& run) {
+    const Stage* node = stage >= 0 ? &catalog.stages.at(stage) : nullptr;
+    const int from_id = node ? stage_floor(*node) : 0;
+    const bool fixed = node && (node->kind() == Kind::sky || node->kind() == Kind::omen);
+    int found = 0;
+    std::string origin;
+    if (from_id && (fixed || !follow)) { found = from_id; origin = "关卡"; }
+    else if (run.floor && *run.floor > 0 && *run.floor <= 7) {
+        found = *run.floor;
+        origin = run.floor_source.empty() ? "当前地图" : run.floor_source;
+    } else if (from_id) { found = from_id; origin = "关卡"; }
+    else if (node && (node->kind() == Kind::sky || node->kind() == Kind::resident || run.in_battle)
+             && last_floor && run.started && started == run.started) {
+        found = last_floor; origin = "本局入口";
     }
-    preset = "S" + std::to_string(s.index) + " " + s.name + "  Lv." + std::to_string(s.rank);
+    if (found) {
+        floor = node ? effective_floor(*node, found) : found;
+        floor_source = origin;
+        manual_floor = false;
+    } else if (!manual_floor) {
+        floor = 0;
+        floor_source.clear();
+    }
 }
 
 void Panel::sync(const Snapshot& data) {
     const auto& run = data.run;
-    if (topic != run.topic) {
+    if (topic != run.topic || (run.started && started && started != run.started)) {
         topic = run.topic;
         focus.clear();
         loaded.clear();
         selected.clear();
         target = 0;
-        input = {};
-        preset.clear();
+        started = 0;
+        last_floor = 0;
+        map_roster.clear();
+        choices.clear();
         follow = true;
         auto_grade = true;
-        grade = -1; floor = 0; auto_floor = true;
+        grade = -1; floor = 0; manual_floor = false; floor_source.clear();
         triggers = {}; observed.reset(); kind = Kind::ordinary;
         choose_stage(-1);
+    }
+    if (run.started) started = run.started;
+    if (run.floor && *run.floor > 0 && *run.floor <= 7 && run.floor_source != "所选区域") last_floor = *run.floor;
+    if (!data.battle) {
+        for (const auto& [id, op] : run.roster)
+            if (op.skills_read) map_roster[id] = op;
     }
     if (in_battle != data.battle) {
         in_battle = data.battle;
@@ -260,7 +210,7 @@ void Panel::sync(const Snapshot& data) {
         open_node = !data.battle && !focus.empty();
         if (stage >= 0) kind = catalog.stages[stage].kind();
     }
-    if (auto_floor && run.floor) floor = std::clamp(*run.floor, 1, 7);
+    resolve_floor(run);
     if (auto_grade && run.grade) grade = std::clamp(*run.grade, 0, 100);
     if (target && std::none_of(data.enemies.begin(), data.enemies.end(),
         [&](const auto& e) { return e.uid == target; })) target = 0;
@@ -269,34 +219,22 @@ void Panel::sync(const Snapshot& data) {
             if (id.starts_with("char_")) { selected = id; break; }
         if (selected.empty() && !data.units.empty()) selected = data.units.begin()->first;
     }
-    auto owned = run.roster.find(selected);
-    const auto* unit = owned == run.roster.end() ? nullptr : &owned->second;
-    const bool has_training = unit && unit->level > 0;
-    if (loaded == selected && (has_training ? observed && *observed == *unit : !observed)) return;
+    if (loaded != selected) {
+        if (!loaded.empty()) choices[loaded] = triggers;
+        loaded = selected;
+        triggers = choices[selected];
+    }
     observed.reset();
-    if (unit && unit->level > 0) observed = *unit;
-    edited = false;
-    loaded = selected;
-    reference = -1;
-    preset.clear();
-    input = {};
-    if (catalog.ops.contains(selected)) {
-        const auto& p = catalog.ops.at(selected);
-        const auto* op = observed ? &*observed : nullptr;
-        const Loadout load(catalog, p, op);
-        phase = load.phase; level = load.level; trust = load.trust;
-        potential = load.potential; module = load.module;
-        input = load.input;
-        if (!p.references.empty()) reference = int(p.references.size()) - 1;
-        if (op) for (int i = 0; i < int(p.references.size()); ++i) {
-            const auto& skill = p.references[i].skill;
-            if (skill.index == op->skill_index && skill.rank == op->skill_rank) reference = i;
+    auto owned = run.roster.find(selected);
+    if (owned == run.roster.end()) return;
+    observed = owned->second;
+    if (data.battle && !observed->skills_read && run.started && map_roster.contains(selected)) {
+        auto& before = map_roster.at(selected);
+        if (before.phase == observed->phase && before.level == observed->level &&
+            before.potential == observed->potential) {
+            observed->skills_read = true;
+            observed->ranks = before.ranks;
         }
-        if (load.skill) choose_skill(*load.skill);
-    } else if (auto* op = find_op(data, selected); op && op->deployed) {
-        input.atk = float(op->current[1]);
-        input.time = float(op->interval);
-        input.apply_stats = false;
     }
 }
 
@@ -319,18 +257,23 @@ void Panel::draw(const Snapshot& data, bool test) {
     for (const auto& [id, op] : data.units) ids.insert(id);
     for (const auto& [id, op] : run.roster) ids.insert(id);
     auto label = [&](const std::string& id) {
-        if (id.empty()) return std::string("手动面板 / 选择干员");
+        if (id.empty()) return std::string("选择干员");
         if (ids.contains(id) || !catalog.ops.contains(id)) return describe(data, id);
         return catalog.ops.at(id).name + "    " + id;
     };
+    bool picked = false;
     ImGui::SetNextItemWidth(-95);
     if (ImGui::BeginCombo("选择干员", label(selected).c_str(), ImGuiComboFlags_HeightLarge)) {
         ImGui::InputTextWithHint("##op", "按名称或 ID 搜索", op_search, sizeof(op_search));
         const auto query = lower(op_search);
         auto option = [&](const auto& id) {
             auto name = label(id);
-            if (lower(name).find(query) != std::string::npos && ImGui::Selectable(name.c_str(), selected == id))
+            if (id == "char_1013_chen2") name += "  火陈 / 水陈";
+            if (lower(name).find(query) != std::string::npos && ImGui::Selectable(name.c_str(), selected == id)) {
                 selected = id;
+                picked = true;
+                op_search[0] = 0;
+            }
         };
         for (const auto& id : ids) option(id);
         if (!catalog.ops.empty()) ImGui::SeparatorText("本地干员库 · 可选择队外干员");
@@ -355,7 +298,7 @@ void Panel::draw(const Snapshot& data, bool test) {
             bonuses(run, op);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("理论 DPS")) {
+        if (ImGui::BeginTabItem("理论 DPH / DPS", nullptr, picked ? ImGuiTabItemFlags_SetSelected : 0)) {
             damage(data, op);
             ImGui::EndTabItem();
         }
@@ -402,21 +345,100 @@ void Panel::bonuses(const Run& run, const Operator* op) {
         ImGui::SameLine();
         ImGui::Text("  按 %s 的职业和部署位置统计", op->name.c_str());
     }
-    conditions(run, triggers);
+    std::optional<Training> base;
+    if (known && !filter_role && catalog.ops.contains(selected)) {
+        base.emplace(catalog, catalog.ops.at(selected), observed ? &*observed : nullptr);
+        role = catalog.ops.at(selected).role;
+    }
+    triggers.ammo_skills = !base || base->ammo;
     const auto report = calculate(run, role, triggers);
-    if (table("bonuses", {"属性与效果", "固定值", "百分比", "独立倍率"})) {
-        for (const auto& [key, a] : report.attributes) {
-            const auto name = key.starts_with("enemy.") ?
-                std::string("敌人") + attr_name(key.substr(6)) : std::string(attr_name(key));
-            cell("%s", name.c_str());
-            cell("%+.3g", a.flat);
-            cell("%+.2f%%", a.percent * 100.);
-            cell("%.3f x", a.scale);
+    using Entry = std::pair<std::string, std::string>;
+    std::vector<Entry> entries;
+    auto number = [](const char* fmt, double n) {
+        char buffer[64];
+        std::snprintf(buffer, sizeof(buffer), fmt, std::abs(n) < 1e-6 ? 0. : n);
+        return std::string(buffer);
+    };
+    auto pct = [&](double v) { return number("%+.4g%%", 100 * (v - 1)); };
+    auto ratio = [&](double v) { return number("×%.3f", v); };
+    auto total = [&](const std::string& label, Modifier outer, Modifier field = {}) {
+        const double scale = (1 + outer.percent) * outer.scale * (1 + field.percent) * field.scale;
+        const double amount = field.apply(outer.apply(0));
+        auto value = std::abs(amount) < 1e-5 ? pct(scale) : number("%+.5g", amount);
+        if (std::abs(amount) > 1e-5 && std::abs(scale - 1) > 1e-5) value += "  " + pct(scale);
+        entries.emplace_back(label, value);
+    };
+    const Scenario plain = base ? base->base : Scenario{};
+    auto field = report.get("field.atk");
+    field.percent += report.previous_atk;
+    total("攻击", report.get("atk"), field);
+    entries.emplace_back("攻速", ratio(speed_ratio(plain, report)));
+    total("生命上限", report.get("max_hp"), report.get("field.max_hp"));
+    total("防御", report.get("def"), report.get("field.def"));
+    entries.emplace_back("敌人物理易伤", pct(report.vulnerability(0)));
+    entries.emplace_back("敌人法术易伤", pct(report.vulnerability(1)));
+    entries.emplace_back("敌人真实易伤", pct(report.vulnerability(2)));
+    entries.emplace_back("敌人元素易伤", pct(report.get("enemy.element").scale));
+    if (report.get("enemy.resist").scale != 1)
+        entries.emplace_back("敌人物法减伤", pct(2 - report.get("enemy.resist").scale));
+    for (int rank : {1,2}) for (auto& [key,value] : report.ranked[rank]) {
+        const std::string name = std::string(rank == 1 ? "精英" : "领袖") + attr_name(key);
+        const auto merged_stat = report.enemy_stat(rank, key);
+        if (key == "attack_speed")
+            entries.emplace_back(name, ratio(std::clamp(merged_stat.apply(100), 10., 600.) / 100));
+        else total(name, report.get("enemy." + key), merged_stat);
+    }
+    for (const char* attr : {"max_hp","def","atk","move_speed","attack_speed"}) {
+        const auto raw = report.get(std::string("enemy.") + attr);
+        const auto change = report.get(std::string("enemy_") + attr + "_down");
+        if (std::string_view(attr) == "attack_speed") {
+            if (raw.flat || raw.percent || change.flat || change.percent)
+                entries.emplace_back("敌人攻速", ratio(std::clamp(change.apply(raw.apply(100)), 10., 600.) / 100));
+        } else if (raw.flat || raw.percent || change.flat || change.percent)
+            total(std::string("敌人") + attr_name(attr), raw, change);
+    }
+    static const std::set<std::string> merged{
+        "atk", "def", "max_hp", "attack_speed", "field.atk", "field.def", "field.max_hp",
+        "field.attack_speed", "field.speed_idle", "enemy_damage_scale[phy]", "enemy_damage_scale[mag]",
+        "enemy_damage_scale[pure]", "enemy.incoming", "enemy.element", "enemy.resist", "enemy.atk", "enemy.max_hp",
+        "enemy.def", "enemy.attack_speed", "enemy.move_speed", "enemy_atk_down", "enemy_max_hp_down",
+        "enemy_def_down", "enemy_attack_speed_down", "enemy_move_speed_down"
+    };
+    for (const auto& [key, a] : report.attributes) {
+        if (merged.contains(key)) continue;
+        const auto name = key.starts_with("enemy.") && key != "enemy.ep" ?
+            std::string("敌人") + attr_name(key.substr(6)) : std::string(attr_name(key));
+        if (key == "def_penetrate" || key == "magic_resist_penetrate" || key == "hp_recovery_per_sec_by_max_hp_ratio")
+            entries.emplace_back(name, pct(1 + a.flat));
+        else total(name, a);
+    }
+    if (report.stacked_atk) entries.emplace_back("技能叠加攻击", pct(1 + report.stacked_atk));
+    if (report.first_damage != 1) entries.emplace_back("首段伤害", ratio(report.first_damage));
+    if (report.resident_hp != 1) entries.emplace_back("居民生命", ratio(report.resident_hp));
+    if (report.ammo_atk) entries.emplace_back("弹药每段叠攻", pct(1 + report.ammo_atk));
+    if (report.ammo_speed) {
+        auto active = report;
+        active.attributes["field.attack_speed"].flat += report.ammo_speed;
+        entries.emplace_back("弹药初期攻速", ratio(speed_ratio(plain, active)));
+    }
+    if (report.ammo_refill) entries.emplace_back("补充弹药", pct(1 + report.ammo_refill));
+    std::map<double, double> times;
+    for (auto& b : report.opening) times[b.seconds] += b.atk;
+    for (auto [time, atk] : times) entries.emplace_back(number("开技前 %.3g 秒加攻", time), pct(1 + atk));
+    if (ImGui::BeginTable("bonuses", 4, flags)) {
+        for (int i = 0; i < 2; ++i) {
+            ImGui::TableSetupColumn("属性", 0, 1.2f);
+            ImGui::TableSetupColumn("合计", 0, 1.f);
+        }
+        ImGui::TableHeadersRow();
+        for (const auto& [label, value] : entries) {
+            cell("%s", label.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextColored(teal, "%s", value.c_str());
         }
         ImGui::EndTable();
     }
-    if (report.attributes.empty()) ImGui::TextDisabled("当前筛选下没有可直接汇总的词条。");
-    ImGui::TextDisabled("局外加成先计入基础面板，局内加成与技能加攻相加。混合藏品可在多个分类中找到。");
+    switches(run, report, triggers);
     ImGui::Separator();
     ImGui::SetNextItemWidth(200);
     ImGui::InputTextWithHint("##find", "搜索名称、说明或 ID", relic_search, sizeof(relic_search));
@@ -531,22 +553,28 @@ void Panel::nodes(const Snapshot& data) {
     ImGui::InputInt("难度", &grade);
     ImGui::EndDisabled();
     grade = std::clamp(grade, -1, s.topic == "rogue_6" ? 16 : 18);
-    if (run.floor) {
-        ImGui::SameLine(); ImGui::Checkbox("本局层数", &auto_floor);
-    }
+    resolve_floor(run);
     ImGui::SameLine();
-    ImGui::BeginDisabled(auto_floor && run.floor.has_value());
-    ImGui::SetNextItemWidth(90);
-    ImGui::InputInt("层数", &floor);
-    ImGui::EndDisabled();
-    floor = std::clamp(floor, 0, 7);
+    if (!floor_source.empty()) {
+        ImGui::TextColored(teal, "第 %d 层 · %s", floor, floor_source.c_str());
+    } else if (floor_rate(s, grade) > 0) {
+        ImGui::SetNextItemWidth(85);
+        if (ImGui::InputInt("层数##manual", &floor)) {
+            floor = std::clamp(floor, 0, 7);
+            manual_floor = floor > 0;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("未识别该区域，可填写 1 至 7 层。");
+    }
     ImGui::SameLine();
     ImGui::SetNextItemWidth(100);
     ImGui::DragFloat("额外生命倍率", &extra_hp, 1, 1, 5000, "%.1f%%", ImGuiSliderFlags_AlwaysClamp);
     ImGui::SameLine();
     ImGui::Checkbox("列出备用敌人", &show_all);
-    ImGui::TextDisabled("难度 -1 或层数 0 关闭相应修正。每层 +%d%%，计 %d 层。关卡生命包含地图与紧急词条。",
-        floor_rate(s, grade), effective_floor(s, floor));
+    if (floor_rate(s, grade) > 0 && !floor)
+        ImGui::TextColored(gold, "未读到层数，请手填。当前生命值未计入层数加成。");
+    else if (floor_rate(s, grade) > 0)
+        ImGui::TextDisabled("%s第 %d 层    每层 +%d%%    累计生命 ×%.3f",
+            manual_floor ? "手填 " : "", floor, floor_rate(s, grade), std::pow(1. + floor_rate(s, grade) / 100., floor));
     if (s.kind() == Kind::sky) {
         ImGui::Text("岁兽残识 · %s", s.id.ends_with("_dlc1") ? "今昔境" : "是非境");
         if (grade >= 0 && grade < 7)
@@ -585,270 +613,122 @@ void Panel::nodes(const Snapshot& data) {
 }
 
 void Panel::damage(const Snapshot& data, const Operator* op) {
-    if (auto id = compare_roster(catalog, data.run, triggers, selected); !id.empty()) {
-        selected = id;
-        loaded.clear();
-        sync(data);
-        op = find_op(data, selected);
-    }
-    conditions(data.run, triggers);
-    const auto report = calculate(data.run, op ? op->role : Role{}, triggers);
-    auto field = [](const char* name, float& value, float low, float high, const char* format = "%.1f") {
-        ImGui::SetNextItemWidth(100);
-        ImGui::DragFloat(name, &value, (high <= 10 ? .01f : 1.f), low, high, format, ImGuiSliderFlags_AlwaysClamp);
-    };
-    if (catalog.ops.contains(selected)) {
-        const auto& p = catalog.ops.at(selected);
-        bool changed = false;
-        ImGui::SetNextItemWidth(85);
-        const auto label = "精英 " + std::to_string(phase);
-        if (ImGui::BeginCombo("##phase", label.c_str())) {
-            for (const auto& [id, stats] : p.phases) {
-                if (ImGui::Selectable(("精英 " + std::to_string(id)).c_str(), phase == id)) {
-                    phase = id;
-                    level = stats.level;
-                    changed = true;
-                }
-            }
-            ImGui::EndCombo();
-        }
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(115);
-        changed |= ImGui::SliderInt("等级", &level, 1, p.phases.at(phase).level, "%d", ImGuiSliderFlags_AlwaysClamp);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(110);
-        changed |= ImGui::SliderInt("信赖档位", &trust, 0, 50, "%d / 50", ImGuiSliderFlags_AlwaysClamp);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(80);
-        changed |= ImGui::SliderInt("潜能", &potential, 1, 6, "%d", ImGuiSliderFlags_AlwaysClamp);
-        auto label_for = [](const Module& m) { return m.name + "  Lv." + std::to_string(m.level); };
-        ImGui::SetNextItemWidth(215);
-        if (ImGui::BeginCombo("模组", module < 0 ? "无模组" : label_for(p.modules[module]).c_str())) {
-            if (ImGui::Selectable("无模组", module < 0)) { module = -1; changed = true; }
-            for (int i = 0; i < int(p.modules.size()); ++i) {
-                const auto& m = p.modules[i];
-                ImGui::BeginDisabled(phase < 2 || level < m.unlock);
-                if (ImGui::Selectable(label_for(m).c_str(), module == i)) { module = i; changed = true; }
-                ImGui::EndDisabled();
-            }
-            ImGui::EndCombo();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("读取本局练度")) { loaded.clear(); sync(data); }
-        ImGui::SameLine();
-        if (ImGui::Button("满级一潜试算")) {
-            phase = p.phases.rbegin()->first;
-            level = p.phases.at(phase).level;
-            trust = 50; potential = 1; module = -1;
-            for (int i = 0; i < int(p.modules.size()); ++i) {
-                const auto& m = p.modules[i];
-                if (m.level == 3 && (m.id == "uniequip_003_angel" || m.id == "uniequip_002_svrash")) module = i;
-            }
-            const int type = input.type;
-            input = {}; input.type = type;
-            preset.clear();
-            if (!p.skills.empty()) choose_skill(p.skills.back());
-            changed = true;
-        }
-        if (changed) {
-            if (!preset.empty() && phase < 2 && (preset.starts_with("S3") ||
-                (phase == 0 && preset.starts_with("S2")))) {
-                const int type = input.type;
-                input = {}; input.type = type; preset.clear();
-            }
-            load_profile(p);
-            edited = true;
-        }
-        if (observed) {
-            const auto& u = *observed;
-            ImGui::TextDisabled("本局  精%d Lv.%d  潜%d  S%d Lv.%d   %s%s", u.phase, u.level, u.potential,
-                u.skill_index, u.skill_rank, u.module.empty() ? "无已读模组" : u.module.c_str(),
-                edited ? "    · 已调整试算" : "");
-        } else ImGui::TextDisabled("库内试算默认满级、满信赖、一潜、无模组。");
-        if (selected != "char_103_angel" && selected != "char_172_svrash")
-            ImGui::TextWrapped("通用模型含等级、信赖、潜能和模组的固定属性。天赋、特殊攻击和模组机制请按下方参数设置。");
-        if (input.basic_hits > 1) ImGui::TextDisabled("普攻每次 %d 段", input.basic_hits);
-        if (input.arts_guard) ImGui::TextDisabled("术技卫士技能期按法术伤害计算。");
-        if (input.no_basic)
-            ImGui::TextColored(gold, "该分支常态不输出伤害，普攻 DPS 为 0。");
-        if (reference >= 0 && reference < int(p.references.size())) {
-            auto title = [](const Skill& s) {
-                return "S" + std::to_string(s.index) + " " + s.name + " Lv." + std::to_string(s.rank);
-            };
-            if (ImGui::TreeNode("skill_reference", "技能说明与数值  ·  %s",
-                                title(p.references[reference].skill).c_str())) {
-                ImGui::SetNextItemWidth(235);
-                if (ImGui::BeginCombo("查阅技能", title(p.references[reference].skill).c_str())) {
-                    for (int i = 0; i < int(p.references.size()); ++i) {
-                        const auto& s = p.references[i].skill;
-                        auto caption = title(s);
-                        if (observed && s.index >= 1 && s.index <= 3 &&
-                            (observed->ranks[s.index - 1] == s.rank ||
-                            (observed->skill_index == s.index && observed->skill_rank == s.rank)))
-                            caption += " · 本局";
-                        if (ImGui::Selectable(caption.c_str(), reference == i)) reference = i;
-                    }
-                    ImGui::EndCombo();
-                }
-                const auto& ref = p.references[reference];
-                const auto& s = ref.skill;
-                ImGui::TextWrapped("%s", ref.description.c_str());
-                ImGui::TextDisabled("初始 %.0f / 所需 %.0f 技力    %s", s.initial, s.cost,
-                    ref.recovery == 1 ? "自动回复" : ref.recovery == 2 ? "攻击回复" :
-                    ref.recovery == 4 ? "受击回复" : "特殊回复");
-                auto exact = std::find_if(p.skills.begin(), p.skills.end(), [&](const Skill& k) {
-                    return k.index == s.index && k.rank == s.rank;
-                });
-                if (exact != p.skills.end()) {
-                    if (ImGui::Button("套用技能预设")) choose_skill(*exact);
-                } else {
-                    if (ImGui::Button("带入攻击参数供调整")) {
-                        input.preset(s);
-                        input.automatic = ref.recovery == 1;
-                        if (!input.automatic) input.cooldown = 0;
-                        if (s.duration <= 0) input.duration = 30;
-                        preset = "自定义 · " + title(s);
-                    }
-                    ImGui::TextWrapped("仅带入直接的攻击、攻速、间隔、单段倍率和段数。请核对多阶段或单次技能的出手次数，非自动回复请填写实际空窗。");
-                }
-                ImGui::TreePop();
-            }
-        }
-    }
-    if (op && op->deployed && op->interval > 0) {
-        if (ImGui::Button("取一次场上面板")) {
-            const auto type = input.type;
-            input = {}; input.type = type;
-            edited = true;
-            input.atk = float(op->current[1]);
-            input.time = float(op->interval * op->current[4] / 100.);
-            input.speed = float(op->current[4]);
-            input.apply_stats = false;
-            input.skill_atk = input.skill_speed = input.skill_time = 0;
-            preset.clear();
-        }
-        ImGui::SameLine();
-        if (ImGui::TreeNode("场上面板详情")) { live_stats(*op); ImGui::TreePop(); }
-        if (op->active) ImGui::TextColored(gold, "当前处于技能中，取值后请勿重复叠加同一技能。");
-    }
-    field("面板攻击", input.atk, 0, 1e7f);
-    ImGui::SameLine(); field("基础间隔 (秒)", input.time, .01f, 10, "%.3f");
-    ImGui::SameLine(); field("攻击速度", input.speed, 1, 1000);
-    ImGui::Checkbox("套用藏品属性", &input.apply_stats);
-    ImGui::SameLine(); ImGui::Checkbox("套用伤害乘区", &input.apply_damage);
-    if (input.angel_x || input.angel_y) {
-        ImGui::SameLine(); ImGui::Checkbox("空中目标", &input.air);
-    }
-    if (input.lord) { ImGui::SameLine(); ImGui::Checkbox("远程普攻", &input.distant); }
-    if (input.per_stack > 0) {
-        ImGui::SetNextItemWidth(140);
-        ImGui::SliderInt("穿透层数", &input.stacks, 0, 25, "%d", ImGuiSliderFlags_AlwaysClamp);
-        ImGui::SameLine(); ImGui::TextDisabled("固定穿透 %.0f", input.per_stack * input.stacks);
-    }
-    if (ImGui::TreeNode("补充属性和穿透")) {
-        field("局内攻击 %", input.field_atk, -100, 5000);
-        ImGui::SameLine(); field("局内攻速", input.field_speed, -600, 600);
-        field("无视防御", input.pierce, 0, 100000);
-        ImGui::SameLine(); field("无视法抗", input.ignore_mr, 0, 100);
-        ImGui::TreePop();
-    }
-    Enemy e;
-    const Enemy* live = nullptr;
-    for (const auto& unit : data.enemies) if (target && target == unit.uid) live = &unit;
-    if (live || (stage >= 0 && row >= 0)) {
-        e = live ? *live : projected(data.run, row);
-        ImGui::TextColored(teal, "%s  %s     HP %.0f   防御 %.1f   法抗 %.1f",
-                           live ? "在场" : "节点预估", e.name.c_str(), live ? e.hp : e.max_hp, e.def, e.mr);
-        ImGui::SameLine();
-        if (ImGui::SmallButton("改用手填")) { target = 0; row = -1; }
-    } else {
-        field("目标防御", defense, 0, 1e7f);
-        ImGui::SameLine(); field("目标法抗", resistance, -100, 100);
-        ImGui::SameLine(); field("目标 HP", hp, 0, 1e9f, "%.0f");
-        e.def = defense; e.mr = resistance; e.hp = hp;
-        ImGui::TextDisabled("手填最终防御、法抗，或到节点预览和在场血量选择目标。");
-    }
-    ImGui::SeparatorText("单体技能参数");
-    ImGui::SetNextItemWidth(115);
-    if (input.no_basic) {
-        bool enabled = !input.no_skill;
-        if (ImGui::Checkbox("技能造成伤害", &enabled)) input.no_skill = !enabled;
-        ImGui::SetNextItemWidth(115);
-    }
-    ImGui::Combo("伤害类型", &input.type, "物理\0法术\0真实\0");
-    if (catalog.ops.contains(selected) && !catalog.ops.at(selected).skills.empty()) {
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(235);
-        if (ImGui::BeginCombo("载入预设", preset.empty() ? "选择技能和等级" : preset.c_str())) {
-            for (auto& skill : catalog.ops.at(selected).skills) {
-                auto label = "S" + std::to_string(skill.index) + " " + skill.name + "  Lv." + std::to_string(skill.rank);
-                bool current = label == preset;
-                if (observed && skill.index >= 1 && skill.index <= 3 &&
-                    (observed->ranks[skill.index-1] == skill.rank ||
-                    (observed->skill_index == skill.index && observed->skill_rank == skill.rank)))
-                    label += " · 本局";
-                if (ImGui::Selectable(label.c_str(), current)) choose_skill(skill);
-            }
-            ImGui::EndCombo();
-        }
-    }
-    ImGui::SameLine();
-    if (ImGui::SmallButton("清空技能修正")) {
-        input.skill_atk = input.skill_speed = input.skill_time = 0;
-        input.power = input.damage = 100;
-        input.hits = input.basic_hits;
-        input.automatic = input.silver_skill = input.indefinite = false;
-        input.initial = 0; input.first_frame = -1;
-        preset.clear();
-    }
-    if (preset.empty()) ImGui::TextDisabled("自定义技能 · 请按技能说明核对下方参数。");
-    if (input.indefinite) ImGui::TextDisabled("持续时间无限或由生存决定，默认试算 30 秒，循环不计空窗。");
-    field("攻击加成 %", input.skill_atk, -100, 5000);
-    ImGui::SameLine(); field("间隔变化 (秒)", input.skill_time, -10, 10, "%+.3f");
-    ImGui::SameLine(); field("攻速变化", input.skill_speed, -600, 600, "%+.1f");
-    field("每段攻击倍率 %", input.power, 0, 10000);
-    ImGui::SameLine(); field("伤害倍率 %", input.damage, 0, 10000);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(95);
-    ImGui::InputInt("每次段数", &input.hits);
-    input.hits = std::clamp(input.hits, 1, 999);
-    field("持续 (秒)", input.duration, 0, 3600);
-    ImGui::SameLine(); field(input.automatic ? "所需技力" : "空窗 (秒)", input.cooldown, 0, 3600);
-    ImGui::SameLine(); ImGui::Checkbox("自动回复", &input.automatic);
-    if (input.automatic) field("初始技力", input.initial, 0, 1000);
-    if (input.automatic) ImGui::SameLine();
-    ImGui::SetNextItemWidth(110);
-    ImGui::InputInt("首次命中帧 (-1 自动)", &input.first_frame);
-    input.first_frame = std::clamp(input.first_frame, -1, 108000);
-    const auto normal = solve(input, e, report, false);
-    const auto skill = solve(input, e, report, true);
-    if (normal.interval <= 0 || skill.interval <= 0 || input.atk <= 0) {
-        ImGui::TextColored(gold, "请设置正的面板攻击与有效攻击间隔。");
+    if (!catalog.ops.contains(selected)) {
+        ImGui::TextWrapped("选择本局干员即可查看全部已解锁技能。需要本地 is_stats.tsv 技能索引。");
         return;
     }
-    const auto base = solve(input, {}, report, false);
-    const auto ref = window(input, {}, report);
-    const auto actual = window(input, e, report);
-    ImGui::SeparatorText("单体理论输出");
-    ImGui::TextColored(teal, "0 甲 0 抗    普攻 %.2f DPS    技能期 %.2f DPS    总伤 %.1f    循环 %.2f DPS",
-                       base.dps, ref.dps, ref.total, ref.cycle_dps);
-    if (table("theory", {"当前目标", "攻击力", "攻速", "间隔帧", "主伤每段", "附伤", "每次总伤", "持续 DPS"})) {
-        auto line = [&](const char* name, const Output& out) {
-            cell("%s", name); cell("%.1f", out.atk); cell("%.1f", out.speed);
-            cell("%d", out.frames); cell("%.2f", out.per_hit); cell("%.2f", out.extra); cell("%.2f", out.volley);
-            ImGui::TableNextColumn();
-            ImGui::TextColored(teal, "%.2f", out.dps);
-        };
-        line("普攻", normal);
-        line("技能", skill);
-        ImGui::EndTable();
+    const auto& p = catalog.ops.at(selected);
+    Training t(catalog, p, observed ? &*observed : nullptr);
+    if (observed && !t.live) {
+        ImGui::TextColored(gold, "这名干员的本局练度尚未读到。");
+        return;
     }
-    ImGui::TextColored(teal, "当前目标   %d 次攻击   技能期 %.2f DPS   总伤 %.1f   循环 %.2f DPS",
-                       actual.count, actual.dps, actual.total, actual.cycle_dps);
-    if (input.automatic) ImGui::Text("首次等待 %.2f 秒    回转 %.2f 秒", actual.delay, actual.off);
-    if (e.hp > 0)
-        ImGui::Text("一轮技能后剩余生命约 %.0f", std::max(0., e.hp - actual.total));
-    ImGui::TextWrapped("按 30 帧/秒，首击默认取攻击间隔中点附近，本次为第 %d 帧。技能期按命中次数计伤，循环含空窗普攻。持续 DPS 不含首击增伤和短时加攻。", actual.first);
+    if (!t.live) ImGui::TextColored(gold, "队外试算 · 最高精英等级、满信赖属性、潜能 1、无模组，技能按最高等级");
+    else {
+        ImGui::Text("精英 %d   Lv.%d    潜能 %d    信赖属性 %d%%    基础攻击 %.0f",
+                    t.phase, t.level, t.potential, t.trust * 2, t.base.atk);
+        ImGui::SameLine();
+        if (t.module) ImGui::Text("   %s Lv.%d", t.module->name.c_str(), t.module->level);
+        else ImGui::TextDisabled("   无生效模组");
+        if (!t.trust_known) ImGui::TextColored(gold, "信赖未读到，暂按 0 计算。");
+        if (!observed->skills_read && std::none_of(observed->ranks.begin(), observed->ranks.end(),
+            [](int n) { return n > 0; }))
+            ImGui::TextColored(gold, "技能列表未读全，只显示已确认的等级。");
+    }
+    triggers.ammo_skills = t.ammo;
+    const auto report = calculate(data.run, p.role, triggers);
+    auto rows = compare_skills(p, t, report);
+    ImGui::SeparatorText("单体 · 0 甲 0 抗");
+    if (p.role.id == "char_1013_chen2") {
+        ImGui::TextDisabled("前排目标 ×%.2f    无水地形%s    节弹 %.0f%%    二技能蓄力增加弹量",
+                            t.base.basic_power, t.base.chen_y3 ? "，开技能视为有水" : "", t.base.spare_shot * 100);
+    }
+    auto render = [&](const char* id, const std::vector<DamageLine>& lines) {
+        if (!ImGui::BeginTable(id, 7, flags)) return;
+        ImGui::TableSetupColumn("技能", 0, 2.5f);
+        ImGui::TableSetupColumn("练度", 0, .9f);
+        ImGui::TableSetupColumn("单段 DPH", 0, 1.26f);
+        ImGui::TableSetupColumn("单次合计", 0, 1.25f);
+        ImGui::TableSetupColumn("间隔 / 秒", 0, 1.15f);
+        ImGui::TableSetupColumn("DPS", 0, 1.40f);
+        ImGui::TableSetupColumn("口径", 0, 2.15f);
+        ImGui::TableHeadersRow();
+        for (auto& line : lines) {
+            ImGui::TableNextColumn();
+            if (line.slot) ImGui::TextWrapped("S%d  %s%s", line.slot, line.name.c_str(), line.generic ? " *" : "");
+            else ImGui::TextUnformatted("普攻");
+            if (ImGui::IsItemHovered() && !line.text.empty()) {
+                ImGui::BeginTooltip();
+                ImGui::PushTextWrapPos(420);
+                ImGui::TextUnformatted(line.text.c_str());
+                if (line.total > 0) ImGui::Text("单次开技合计 %.2f", line.total);
+                ImGui::PopTextWrapPos();
+                ImGui::EndTooltip();
+            }
+            if (!line.slot) cell("%s", "—");
+            else if (line.rank > 7) cell("专 %d", line.rank - 7);
+            else cell("Lv.%d", line.rank);
+            if (line.missing) {
+                for (int i = 0; i < 5; ++i) cell("%s", "—");
+                continue;
+            }
+            cell("%.2f", line.hit);
+            cell("%.2f", line.volley);
+            cell("%.3f", line.interval);
+            ImGui::TableNextColumn();
+            ImGui::TextColored(teal, "%.2f", line.dps);
+            if (line.charged_dps && std::abs(line.dps - line.charged_dps) > .005)
+                ImGui::TextWrapped("蓄力 %.2f", line.charged_dps);
+            ImGui::TableNextColumn();
+            if (line.hits > 1) ImGui::TextWrapped("%d 段 · %s", line.hits, line.note.c_str());
+            else ImGui::TextWrapped("%s", line.note.c_str());
+        }
+        ImGui::EndTable();
+    };
+    render("skills", rows);
+    switches(data.run, report, triggers);
+    if (std::any_of(rows.begin(), rows.end(), [](const auto& line) { return line.generic; }))
+        ImGui::TextWrapped("* 通用估算使用技能表数值。特殊天赋、召唤、额外伤害和多阶段机制可能影响结果。");
+    ImGui::TextDisabled("DPH 取首次命中，单次合计包含多段。弹药按整匣平均，限时技能按持续期平均。");
+    std::optional<Enemy> enemy;
+    if (target) for (auto& e : data.enemies) if (e.uid == target) enemy = e;
+    if (!enemy && row >= 0 && stage >= 0 && row < int(catalog.stages[stage].rows.size()))
+        enemy = projected(data.run, row);
+    if (enemy) {
+        ImGui::Text("对 %s    防御 %.1f    法抗 %.1f", enemy->name.c_str(), enemy->def, enemy->mr);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("取消目标")) { target = 0; row = -1; }
+        render("targetskills", compare_skills(p, t, report, *enemy));
+    }
+    if (!data.run.roster.empty() && ImGui::TreeNode("本局干员对比 · 0 甲 0 抗")) {
+        if (table("roster", {"干员", "普攻 DPS", "一技能 DPS", "二技能 DPS", "三技能 DPS"})) {
+            for (auto& [id, unit] : data.run.roster) {
+                if (!catalog.ops.contains(id) || !unit.level) continue;
+                auto& profile = catalog.ops.at(id);
+                Training train(catalog, profile, &unit);
+                if (!train.live) continue;
+                auto buffs = calculate(data.run, profile.role, id == selected ? triggers :
+                    choices.contains(id) ? choices.at(id) : Conditions{});
+                auto result = compare_skills(profile, train, buffs);
+                ImGui::TableNextColumn();
+                ImGui::PushID(id.c_str());
+                if (ImGui::Selectable(profile.name.c_str(), id == selected, ImGuiSelectableFlags_SpanAllColumns))
+                    selected = id;
+                ImGui::PopID();
+                for (int i = 0; i < 4; ++i) {
+                    auto value = std::find_if(result.begin(), result.end(), [i](auto& l) { return l.slot == i; });
+                    if (value == result.end() || value->missing) cell("%s", "—");
+                    else cell("%.1f%s", value->dps, value->generic ? " *" : "");
+                }
+            }
+            ImGui::EndTable();
+        }
+        ImGui::TreePop();
+    }
+    if (op && op->deployed && ImGui::TreeNode("在场面板")) {
+        live_stats(*op);
+        ImGui::TreePop();
+    }
 }
 
 void Panel::enemies(const Snapshot& data) {
