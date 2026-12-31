@@ -4,12 +4,14 @@ from pathlib import Path
 import argparse
 import json
 import math
+import re
 
 PROFESSIONS = {1: "warrior", 2: "sniper", 4: "tank", 8: "medic", 16: "support",
                32: "caster", 64: "special", 512: "pioneer"}
 POSITIONS = {1: "melee", 2: "ranged", 3: "all"}
 # Only simple, manually checked sustained skills. No automatic inference from an atk key.
-SKILLS = {"skchr_angel_2", "skchr_angel_3", "skchr_svrash_3"}
+SKILLS = {"skchr_angel_2", "skchr_angel_3", "skchr_svrash_3",
+          "skchr_surtr_2", "skchr_surtr_3", "skchr_huang_2"}
 
 
 def official(layer, key):
@@ -53,6 +55,11 @@ def stage_enemies(doc, difficulty, db, problems):
                 optional = any(action.get(k) for k in
                                ("randomSpawnGroupKey", "randomSpawnGroupPackKey", "hiddenGroup"))
                 kinds[key] = max(kinds.get(key, 0), 1 if optional else 2)
+    for branch in (doc.get("branches") or {}).values():
+        for phase in branch.get("phases") or []:
+            for action in phase.get("actions") or []:
+                if action.get("actionType") == 0 and action.get("key"):
+                    kinds.setdefault(action["key"], 1)
     for ref in doc.get("enemyDbRefs") or []:
         try:
             key, name, level, rank, hp, defense, mr = enemy(db, ref)
@@ -77,13 +84,38 @@ def stage_enemies(doc, difficulty, db, problems):
             yield ("E", key, name, level, rank, *values.values(), kinds.get(key, 0))
 
 
-def operators(chars, favor, skills):
+def description(level, params):
+    """Render the numeric placeholders in a local skill description for the reference panel."""
+    def replace(match):
+        key, _, fmt = match[1].partition(":")
+        value = params.get(key.lstrip("-").lower())
+        if value is None:
+            return match[0]
+        if key.startswith("-"):
+            value = -value
+        return f"{value * 100:.5g}%" if "%" in fmt else f"{value:.6g}"
+
+    raw = re.sub(r"<(?:@|\$|/)[^>]*>", "", level.get("description") or "")
+    result = re.sub(r"\{([^{}]+)\}", replace, raw.replace("\\n", " "))
+    return result[:850] or "—"
+
+
+def operators(chars, favor, skills, equips=None, equip_info=None):
+    modules = {}
+    for mid, cfg in (equip_info or {}).get("equipDict", {}).items():
+        for row in (equips or {}).get(mid, {}).get("phases") or []:
+            attrs = {i["key"]: i["value"] for i in row.get("attributeBlackboard") or []}
+            if not mid.startswith("uniequip_001_"):
+                modules.setdefault(cfg.get("tmplId") or cfg["charId"], []).append(
+                    (mid, row["equipLevel"], cfg.get("uniEquipName") or mid,
+                     attrs.get("atk", 0), attrs.get("attack_speed", 0), cfg.get("unlockLevel") or 0))
     for frame in favor["favorFrames"]:
         yield "T", frame["level"], frame["data"]["battlePhase"]
     for key, op in chars.items():
         if not key.startswith("char_") or op["profession"] not in PROFESSIONS:
             continue
         trust = (op.get("favorKeyFrames") or [{}])[-1].get("data") or {}
+        present = False
         for phase, blocks in enumerate(op.get("phases") or []):
             frames = blocks.get("attributesKeyFrames") or []
             if not frames:
@@ -91,20 +123,46 @@ def operators(chars, favor, skills):
             lo, hi = frames[0]["data"], frames[-1]["data"]
             if not hi["atk"] or not hi["baseAttackTime"] or not hi["attackSpeed"]:
                 continue
+            present = True
             yield ("O", key, op["name"], PROFESSIONS[op["profession"]],
                    POSITIONS.get(op["position"], ""), op.get("subProfessionId") or "",
                    phase, frames[-1]["level"], lo["atk"] or 0, hi["atk"],
                    hi["baseAttackTime"], hi["attackSpeed"], trust.get("atk") or 0,
                    trust.get("attackSpeed") or 0)
+        if not present:
+            continue
+        for potential, rank in enumerate(op.get("potentialRanks") or [], 2):
+            attrs = (rank.get("buff") or {}).get("attributes") or {}
+            flat = {i["attributeType"]: i["value"] for i in attrs.get("attributeModifiers") or []
+                    if i["formulaItem"] == 0}
+            if 1 in flat or 7 in flat:
+                yield "P", key, potential, flat.get(1, 0), flat.get(7, 0)
+        for row in modules.get(key, []):
+            yield "M", key, *row
         for i, skill in enumerate(op.get("skills") or [], 1):
             sk = skill["skillId"]
-            if sk not in SKILLS:
+            if not sk or sk not in skills:
                 continue
+            simple = sk in SKILLS or sk.startswith(
+                ("skcom_atk_up[", "skcom_quickattack[", "skcom_magic_rage["))
             for lvl, entry in enumerate(skills[sk]["levels"], 1):
-                p = {x["key"]: x["value"] for x in entry["blackboard"]}
+                p = {x["key"].lower(): x["value"] for x in entry.get("blackboard") or [] if x.get("key")}
+                sp = entry.get("spData") or {}
+                yield ("R", key, i, lvl, entry.get("name") or sk, description(entry, p),
+                       sp.get("spType") or 0, sp.get("spCost") or 0, sp.get("initSp") or 0,
+                       entry.get("duration") or 0, p.get("atk") or 0, p.get("attack_speed") or 0,
+                       p.get("base_attack_time") or 0, p.get("attack@atk_scale", p.get("atk_scale")) or 1,
+                       int(p.get("attack@times", p.get("times")) or 1))
+                if not simple:
+                    continue
+                offset = p.get("base_attack_time", 0)
+                if sk == "skchr_angel_3":
+                    offset *= 2
                 yield ("K", key, i, entry["name"], lvl, p.get("atk", 0),
-                       p.get("attack@atk_scale", 1), int(p.get("attack@times", 1)),
-                       p.get("base_attack_time", 0), entry["duration"], entry["spData"]["spCost"])
+                       p.get("attack@surtr_s_2[critical].atk_scale", p.get("attack@atk_scale", 1)),
+                       int(p.get("attack@times", 1)),
+                       offset, entry["duration"], entry["spData"]["spCost"],
+                       entry["spData"].get("initSp") or 0, p.get("attack_speed", 0))
 
 
 def export(path):
@@ -133,8 +191,9 @@ def export(path):
             print("\t".join(map(fmt, row)), file=file)
             totals[row[0]] += 1
 
-        print("IS_STATS_V2", file=file)
-        for row in operators(table("character_table"), table("favor_table"), table("skill_table")):
+        print("IS_STATS_V3", file=file)
+        for row in operators(table("character_table"), table("favor_table"), table("skill_table"),
+                             table("battle_equip_table"), table("uniequip_table")):
             write(row)
         asset = index.connection.execute(
             "SELECT logical_name FROM assets WHERE logical_name LIKE 'gamedata/excel/roguelike_topic_table%' LIMIT 1"
@@ -148,7 +207,7 @@ def export(path):
                         continue
                     try:
                         doc = parse("gamedata/levels/" + level.lower(), "LevelData",
-                                    ["enemyDbRefs", "waves", "runes"])
+                                    ["enemyDbRefs", "waves", "branches", "runes"])
                     except (KeyError, FileNotFoundError):
                         issues[level] += 1
                         continue

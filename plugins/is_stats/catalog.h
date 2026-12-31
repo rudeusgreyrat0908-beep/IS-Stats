@@ -26,6 +26,20 @@ struct Skill {
     double atk, scale;
     int hits;
     double time, duration, cost;
+    double initial = 0, speed = 0;
+};
+
+struct Reference {
+    Skill skill;
+    int recovery;
+    std::string description;
+};
+
+struct Flat { double atk = 0, speed = 0; };
+struct Module {
+    std::string id, name;
+    int level, unlock;
+    Flat flat;
 };
 
 struct Profile {
@@ -33,15 +47,49 @@ struct Profile {
     Role role;
     std::map<int, Phase> phases;
     std::vector<Skill> skills;
+    std::vector<Reference> references;
+    std::map<int, Flat> potential;
+    std::vector<Module> modules;
+    Flat bonus(int rank, const Module* mod) const {
+        Flat sum = mod ? mod->flat : Flat{};
+        for (auto& [r, f] : potential) if (r <= rank) {
+            sum.atk += f.atk;
+            sum.speed += f.speed;
+        }
+        return sum;
+    }
 };
+
+enum class Kind { ordinary, sky, resident, hunt, omen };
+inline const char* kind_name(Kind k) {
+    switch (k) {
+    case Kind::sky: return "洞内 · 岁兽残识";
+    case Kind::resident: return "居民作战";
+    case Kind::hunt: return "追猎";
+    case Kind::omen: return "谤天等特殊作战";
+    default: return "其他作战";
+    }
+}
 
 struct Stage {
     std::string topic, id, name, level;
     int variant;
     bool elite, boss;
     std::vector<Enemy> rows;
+    Kind kind() const {
+        if (topic == "rogue_5" && id.starts_with("ro5_sv_")) return Kind::sky;
+        if (topic == "rogue_5" && id.starts_with("ro5_fs_")) return Kind::omen;
+        if (topic == "rogue_6") {
+            for (const char* s : {"ro6_t_8", "ro6_t_8_b", "ro6_t_8_c", "ro6_t_9",
+                                  "ro6_t_9_b", "ro6_t_9_c", "ro6_t_10", "ro6_t_11"})
+                if (id == s) return Kind::resident;
+            if (id.starts_with("ro6_c_")) return Kind::hunt;
+        }
+        return Kind::ordinary;
+    }
     std::string label() const {
-        return name + (elite ? " · 紧急" : boss ? " · 领袖" : " · 普通") +
+        auto prefix = kind() == Kind::ordinary ? std::string{} : std::string(kind_name(kind())) + "  ";
+        return prefix + name + (elite ? " · 紧急" : boss ? " · 领袖" : " · 普通") +
                (variant ? " · 替换 " + std::to_string(variant) : "") + "   " + id;
     }
 };
@@ -59,6 +107,18 @@ struct Catalog {
 
     // Never automatically choose a same-name stage or another topic.
     int match(const Run& run) const {
+        if (run.in_battle && !run.level_id.empty()) {
+            const auto key = lower(run.level_id);
+            int result = -1;
+            for (int i = 0; i < static_cast<int>(stages.size()); ++i) {
+                const auto& s = stages[i];
+                const auto path = lower(s.level);
+                if (s.topic != run.topic || (key != path && !path.ends_with("/" + key))) continue;
+                if (result >= 0) return -1;
+                result = i;
+            }
+            return result;
+        }
         if (run.focus.empty()) return -1;
         for (int i = 0; i < static_cast<int>(stages.size()); ++i) {
             auto& s = stages[i];
@@ -72,7 +132,7 @@ struct Catalog {
         std::string line;
         std::size_t bytes = 0;
         int enemies = 0;
-        if (!std::getline(in, line) || line != "IS_STATS_V2") throw std::runtime_error("header");
+        if (!std::getline(in, line) || (line != "IS_STATS_V2" && line != "IS_STATS_V3")) throw std::runtime_error("header");
         while (std::getline(in, line)) {
             bytes += line.size() + 1;
             if (bytes > 16 * 1024 * 1024 || line.size() > 4096) throw std::runtime_error("size");
@@ -102,9 +162,21 @@ struct Catalog {
                 if (integer(7) < 1 || number(10) <= 0 || number(11) <= 0) throw std::runtime_error("panel");
                 op.phases[integer(6)] = {integer(7), number(8), number(9), number(10), number(11),
                                          number(12), number(13)};
-            } else if (f.size() == 11 && f[0] == "K") {
+            } else if (f.size() == 15 && f[0] == "R") {
+                auto& ref = result.ops.at(f[1]).references.emplace_back();
+                ref.skill = {integer(2), f[4], integer(3), number(10), number(13), integer(14),
+                             number(12), number(9), number(7), number(8), number(11)};
+                ref.recovery = integer(6);
+                ref.description = f[5];
+            } else if (f.size() == 5 && f[0] == "P") {
+                result.ops.at(f[1]).potential[integer(2)] = {number(3), number(4)};
+            } else if (f.size() == 8 && f[0] == "M") {
+                result.ops.at(f[1]).modules.push_back({f[2], f[4], integer(3), integer(7),
+                                                       {number(5), number(6)}});
+            } else if (f.size() >= 11 && f.size() <= 13 && f[0] == "K") {
                 result.ops.at(f[1]).skills.push_back({integer(2), f[3], integer(4), number(5),
-                    number(6), integer(7), number(8), number(9), number(10)});
+                    number(6), integer(7), number(8), number(9), number(10),
+                    f.size() >= 12 ? number(11) : 0, f.size() >= 13 ? number(12) : 0});
             } else if (f.size() == 8 && f[0] == "S") {
                 result.stages.push_back({f[1], f[2], f[3], f[4], integer(5), integer(6) != 0, integer(7) != 0});
             } else if (f.size() == 9 && f[0] == "E" && !result.stages.empty() && number(5) > 0) {

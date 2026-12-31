@@ -13,6 +13,7 @@ namespace ark::is_stats {
 
 struct Role {
     std::string profession, position, branch, id;
+    bool operator==(const Role&) const = default;
 };
 
 struct Operator {
@@ -25,6 +26,10 @@ struct Operator {
     std::array<double, 5> raw{}, current{};
     double interval = 0;
     int phase = -1, level = 0, favor = -1;
+    int trust = -1, potential = 0, skill_index = 0, skill_rank = 0, module_level = 0;
+    std::string module;
+    std::array<int, 3> ranks{};
+    bool operator==(const Operator&) const = default;
 };
 
 struct Enemy {
@@ -34,7 +39,7 @@ struct Enemy {
     double hp = 0, max_hp = 0, def = 0, mr = 0;
     bool hidden = false;
     int level = 0, rank = 0, spawn = 0;
-    double incoming = 1;
+    double incoming = 1, all_incoming = 1;
 };
 
 struct Effect {
@@ -56,9 +61,10 @@ struct Source {
 struct Run {
     std::string topic;
     std::string focus, level_id;
-    std::optional<int> grade;
+    std::vector<std::string> alternatives;
+    std::optional<int> grade, floor;
     bool in_battle = false;
-    std::optional<int> gold, hope, scrap;
+    std::optional<int> gold, hope, scrap, scrap_value, scrap_limit;
     std::vector<Source> sources;
     std::map<std::string, Operator> roster;
     std::string warning;
@@ -77,18 +83,35 @@ struct Modifier {
     double apply(double base) const { return (base + flat) * (1 + percent) * scale; }
 };
 
-enum class State { counted, mismatch, conditional, inactive };
+enum class State { counted, mismatch, conditional, inactive, exploration, timed, triggered };
+enum class Group { all, combat, panel, field, multiplier, speed, skills, enemy, deploy,
+                   mechanism, explore };
+Group classify(const Effect& effect);
+const char* group_name(Group group);
+bool belongs(const Source& src, Group group);
+
+struct BuffWindow {
+    double atk = 0, seconds = 0;
+};
+struct Conditions {
+    int uses = 1, blocked = 0, scrap = 0, value = 0, free_slots = 0;
+    bool first_deploy = false, on_spawn = false, evaded = false, took_hit = false;
+    bool candle = false, special_tile = false, fresh_enemy = true;
+};
 struct BonusReport {
     std::map<std::string, Modifier> attributes;
     std::vector<std::vector<State>> states;
-    int pending = 0;
+    std::vector<BuffWindow> opening;
+    double stacked_atk = 0, previous_atk = 0;
+    double first_damage = 1;
+    double resident_hp = 1;
     Modifier get(const std::string& key) const {
         auto it = attributes.find(key);
         return it == attributes.end() ? Modifier{} : it->second;
     }
 };
 
-BonusReport calculate(const Run& run, const Role& role);
+BonusReport calculate(const Run& run, const Role& role, const Conditions& triggers = {});
 const char* reason(const Effect& effect);
 const char* attr_name(const std::string& key);
 std::string lower(std::string s);

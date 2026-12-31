@@ -137,7 +137,7 @@ struct View {
             }
         } catch (const std::exception& ex) { warn(run.warning, ex.what()); }
         if (!definition) {
-            warn(run.warning, "部分藏品缺少配置，未计入");
+            warn(run.warning, "部分藏品仅有物品说明");
             return;
         }
         each(field(definition, "buffs"), [&](void* buff) {
@@ -161,6 +161,10 @@ struct View {
         run.hope = r.get<int>(meta.get(), "remainPopulation");
         if (r.class_field(r.checked_class(meta.get()), "scrapInventoryCount"))
             run.scrap = r.get<int>(meta.get(), "scrapInventoryCount");
+        if (r.class_field(r.checked_class(meta.get()), "scrapInventoryValue"))
+            run.scrap_value = r.get<int>(meta.get(), "scrapInventoryValue");
+        if (r.class_field(r.checked_class(meta.get()), "scrapInventoryLimit"))
+            run.scrap_limit = r.get<int>(meta.get(), "scrapInventoryLimit");
         Root detail;
         try {
             detail = Root(r, topic_detail(run.topic));
@@ -211,28 +215,98 @@ struct View {
         each(r.call(deck.get(), "get_cards"), [&](void* card) {
             add_operator(run, chars.get(), r.string(r.call(card, "get_key")));
         });
+        each(r.call(controller, "get_playerDataList"), [&](void* player) {
+            if (r.get<int>(player, "playerSide") != side) return;
+            each(field(player, "characters"), [&](void* row) {
+                const auto id = text(row, "id");
+                if (!id.starts_with("char_")) return;
+                add_operator(run, chars.get(), id);
+                try { training(run, row, run.roster.at(id)); }
+                catch (const std::exception& ex) { warn(run.warning, ex.what()); }
+            });
+        });
     }
 
-    // Read only a visible battle detail panel. A cursor can describe a previously
-    // visited node, and a cached view may survive after the popup has been hidden.
-    std::string focused_stage(const std::string& topic) {
-        auto* type = r.find("Torappu.UI.Roguelike", "RoguelikeFocusView");
+    // A visible detail panel owns the selection. Both special themes have their
+    // own GameObject instead of the base view's RectTransform.
+    bool focus_view(Run& run, const char* ns, const char* name, bool custom) {
+        auto* type = r.find(ns, name);
         Root managed(r, r.type_object(r.class_type(type)));
         auto* find = r.method(r.find("UnityEngine", "Object"), "FindObjectOfType", 1, {"System.Type"});
         Root view(r, r.invoke(find, nullptr, {managed.get()}));
-        if (!view.get() || !r.unbox<bool>(r.call(view.get(), "get_isActiveAndEnabled"))) return {};
-        Root panel(r, field(view.get(), "_panelBattleInfo"));
-        if (!panel.get()) return {};
-        Root go(r, r.call(panel.get(), "get_gameObject"));
-        if (!r.unbox<bool>(r.call(go.get(), "get_activeInHierarchy"))) return {};
+        if (!view.get() || !r.unbox<bool>(r.call(view.get(), "get_isActiveAndEnabled"))) return false;
+        Root panel(r, field(view.get(), custom ? "_panelBattleInfoNode" : "_panelBattleInfo"));
+        if (!panel.get()) return false;
+        auto* go = custom ? panel.get() : r.call(panel.get(), "get_gameObject");
+        if (!go || !r.unbox<bool>(r.call(go, "get_activeInHierarchy"))) return false;
         Root model(r, field(view.get(), "m_cacheModel"));
-        const auto displayed = r.string(r.call(view.get(), "get_cacheStageId"));
-        if (!model.get()) return displayed;
-        const auto model_topic = text(model.get(), "topicId");
-        if (!model_topic.empty() && model_topic != topic) return {};
+        if (!model.get()) return false;
+        const auto topic = text(model.get(), "topicId");
+        if (!topic.empty() && topic != run.topic) return false;
         const auto id = text(model.get(), "focusStageId");
-        if (id.empty()) return displayed;
-        return displayed.empty() || displayed == id ? id : std::string{};
+        const auto active = r.string(r.call(model.get(), "GetActiveFocusStageId"));
+        const auto displayed = custom ? active : r.string(r.call(view.get(), "get_cacheStageId"));
+        if (!active.empty() && !displayed.empty() && active != displayed) return false;
+        run.focus = !displayed.empty() ? displayed : !active.empty() ? active : id;
+        Root info(r, field(model.get(), "detailInfo"));
+        each(field(info.get(), "battleList"), [&](void* value) {
+            auto key = r.string(value);
+            if (!key.empty() && run.alternatives.size() < 32) run.alternatives.push_back(key);
+        });
+        if (run.focus.empty() && run.alternatives.size() == 1) run.focus = run.alternatives[0];
+        return !run.focus.empty() || !run.alternatives.empty();
+    }
+
+    void focused_stage(Run& run) {
+        try {
+            if (run.topic == "rogue_5" &&
+                focus_view(run, "Torappu.UI.Roguelike.RL05", "RL05FocusSkyNodePlugin", true)) return;
+            if (run.topic == "rogue_6" &&
+                focus_view(run, "Torappu.UI.Roguelike.RL06", "RL06FocusViewPlugin", true)) return;
+        } catch (const std::exception&) { /* Try the shared view on other client versions. */ }
+        focus_view(run, "Torappu.UI.Roguelike", "RoguelikeFocusView", false);
+    }
+
+    void training(Run& run, void* row, Operator& op) {
+        op.level = r.get<int>(row, "level");
+        op.phase = r.get<int>(row, "evolvePhase");
+        op.potential = std::clamp(r.get<int>(row, "potentialRank"), 0, 5) + 1;
+        if (run.in_battle) {
+            op.trust = std::clamp(r.get<int>(row, "favorBattlePhase"), 0, 50);
+            Root skill(r, field(row, "mainSkill"));
+            if (skill.get()) {
+                op.skill_index = r.get<int>(row, "mainSkillIndex") + 1;
+                op.skill_rank = r.get<int>(skill.get(), "level");
+                op.skill = text(skill.get(), "skillId");
+            }
+            each(field(row, "uniEquipQueries"), [&](void* eq) {
+                const auto key = text(eq, "key");
+                if (key.empty() || key.starts_with("uniequip_001_")) return;
+                op.module = key;
+                op.module_level = r.get<int>(eq, "level");
+            });
+            return;
+        }
+        op.favor = r.get<int>(row, "favorPoint");
+        const int base = r.get<int>(row, "mainSkillLvl");
+        op.skill_index = r.unbox<int>(r.call(row, "GetDefaultSkillIndex")) + 1;
+        int index = 0;
+        each(r.call(row, "GetCurSkills"), [&](void* skill) {
+            if (++index > 3 || !r.get<bool>(skill, "unlock")) return;
+            op.ranks[index - 1] = std::clamp(base + r.get<int>(skill, "specializeLevel"), 1, 10);
+            if (index == op.skill_index) {
+                op.skill = text(skill, "skillId");
+                op.skill_rank = op.ranks[index - 1];
+            }
+        });
+        Root tmpl(r, field(row, "currentTmpl"));
+        Root fallback(r, tmpl.get() ? nullptr : r.string_new(op.id.c_str()));
+        void* key = tmpl.get() ? tmpl.get() : fallback.get();
+        const auto eq = r.string(r.call(row, "GetEquipId", {key}));
+        if (!eq.empty() && !eq.starts_with("uniequip_001_")) {
+            op.module = eq;
+            op.module_level = r.unbox<int>(r.call(row, "GetCurEquipLevel", {key}));
+        }
     }
 
     Run inventory() {
@@ -243,10 +317,34 @@ struct View {
         Root game(r, field(current.get(), "game"));
         run.topic = text(game.get(), "theme");
         if (run.topic.empty()) return run;
-        try { run.focus = focused_stage(run.topic); }
+        try { focused_stage(run); }
         catch (const std::exception& ex) { warn(run.warning, "自动识别节点不可用，可手选关卡"); }
         try { run.grade = r.get<int>(game.get(), "modeGrade"); }
         catch (const std::exception& ex) { warn(run.warning, "未读到难度"); }
+        try {
+            Root cursor(r, field(field(current.get(), "player"), "cursor"));
+            if (cursor.get()) {
+                const auto zone = r.get<int>(cursor.get(), "zone");
+                if (zone >= 1 && zone <= 7) run.floor = zone;
+            }
+        } catch (const std::exception&) { /* Manual floor remains available. */ }
+        if (run.topic == "rogue_6") {
+            try {
+                Root box(r, field(field(current.get(), "module"), "scrap"));
+                Root items(r, field(box.get(), "inventory"));
+                if (items.get()) {
+                    int count = 0;
+                    long long total = 0;
+                    dictionary(items.get(), [&](void* entry) {
+                        ++count;
+                        total += r.get<int>(entry, "value");
+                    });
+                    run.scrap_limit = r.get<int>(box.get(), "limit");
+                    run.scrap = count;
+                    run.scrap_value = int(std::clamp(total, 0LL, 100000000LL));
+                }
+            } catch (const std::exception&) { warn(run.warning, "请手填零件箱数据"); }
+        }
         Root properties(r, field(field(current.get(), "player"), "property"));
         if (properties.get()) {
             run.gold = r.get<int>(properties.get(), "gold");
@@ -273,9 +371,8 @@ struct View {
                 if (id.empty()) return;
                 add_operator(run, chars.get(), id);
                 auto& op = run.roster.at(id);
-                op.level = r.get<int>(row, "level");
-                op.phase = r.get<int>(row, "evolvePhase");
-                op.favor = r.get<int>(row, "favorPoint");
+                try { training(run, row, op); }
+                catch (const std::exception& ex) { warn(run.warning, ex.what()); }
             });
         }
         catch (const std::exception& ex) { warn(run.warning, ex.what()); }

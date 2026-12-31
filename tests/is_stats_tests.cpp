@@ -53,7 +53,7 @@ void test_filters() {
     CHECK(near(a.at("level_char_limit_add").flat, 1));
     CHECK(near(a.at("level_init_cost_add").flat, 11));
     CHECK(near(a.at("modify_sp_recover[normal]").flat, .2));
-    CHECK(report.pending == 3);
+    CHECK(report.states[0][9] == State::timed && report.opening.size() == 1);
     CHECK(report.states.at(0).at(8) == State::inactive);
     CHECK(near(calculate(run, {"sniper", "ranged", "fastshot"}).attributes.at("atk").percent, 100.35));
     CHECK(calculate(run, {"sniper", "ranged", "other"}).states[0][7] == State::mismatch);
@@ -90,13 +90,13 @@ void test_theory() {
     auto basic = solve(s, target, report, false);
     auto result = solve(s, target, report, true);
     CHECK(near(basic.atk, 1150) && near(basic.dps, 1425));
-    CHECK(near(result.atk, 1650));
-    CHECK(near(result.per_hit, 1938));
+    CHECK(near(result.atk, 1725));
+    CHECK(near(result.per_hit, 2037));
     CHECK(near(result.interval, .5));
-    CHECK(near(result.volley, 9690));
-    CHECK(near(result.dps, 19380));
-    CHECK(near(cycle(basic, result, 15, 30), 7410));
-    CHECK(cycle(basic, result, 0, 0) == 0);
+    CHECK(near(result.volley, 10185));
+    CHECK(near(result.dps, 20370));
+    CHECK(near(window(s, target, report).cycle_dps, 7740));
+    CHECK(window(s, target, report).count == 30);
     s.apply_stats = false;
     CHECK(near(solve(s, target, report, false).atk, 1000));
     CHECK(near(solve(s, target, report, false).interval, 1));
@@ -118,7 +118,57 @@ void test_theory() {
     CHECK(near(preview(target, Stage{"rogue_6"}, 5, {}).hp, 24700));
     CHECK(std::string(reason({"char_random_target_attribute"})).find("随机") != std::string::npos);
     CHECK(std::string(reason({"global_buff_normal", {}, {{"key", "atk_up_on_skill_start"}}})).find("技能") != std::string::npos);
-    CHECK(std::string(reason({"unknown"})).find("暂未支持") != std::string::npos);
+    CHECK(classify({"char_ability_new"}) == Group::mechanism);
+}
+
+void test_scenarios() {
+    Stage sky{"rogue_5", "ro5_sv_1"}, later{"rogue_5","ro5_sv_1_dlc1"};
+    Stage camp{"rogue_6", "ro6_t_8_b"}, hunt{"rogue_6","ro6_c_1"};
+    CHECK(sky.kind() == Kind::sky && later.kind() == Kind::sky);
+    CHECK(hunt.kind() == Kind::hunt && camp.kind() == Kind::resident);
+    CHECK(effective_floor(later, 4) == 6 && effective_floor(sky, 6) == 5);
+    Enemy e;
+    e.max_hp = 10000;
+    CHECK(near(preview(e, sky, 6, {}, 1, 2).max_hp, 10000 * .5 * 1.4 * 1.03 * 1.03));
+    CHECK(near(preview(e, sky, 7, {}, 1, 1).max_hp, 14560));
+    CHECK(near(preview(e, camp, 16, {}, 1, 3).max_hp, 13000 * std::pow(1.25, 3)));
+    e.rank = 2;
+    auto boss = preview(e, sky, 14, {});
+    CHECK(near(boss.all_incoming * boss.incoming, .8));
+    e.rank = 0; e.id = "enemy_2101_dyspll";
+    CHECK(near(preview(e, sky, 7, {}).max_hp, 15000));
+    e.id.clear();
+    Run run;
+    run.sources.push_back({"a", "mixed", "", 1, {
+        {"immediate_reward"}, {"char_attribute_add", {{"attack_speed", 5}}},
+        {"global_buff_normal", {{"max_hp", .6}}, {{"key", "rogue_6_enemy_hp_savage"}}}
+    }});
+    CHECK(belongs(run.sources[0], Group::explore) && belongs(run.sources[0], Group::combat));
+    CHECK(belongs(run.sources[0], Group::speed) && belongs(run.sources[0], Group::enemy));
+    CHECK(near(preview(e, camp, 4, calculate(run, {})).hp, 6000));
+    CHECK(near(preview(e, hunt, 4, calculate(run, {})).hp, 10000));
+    run.sources = {{"s", "", "", 1, {
+        {"global_buff_normal", {{"atk", .6},{"duration",1}}, {{"key","atk_up_on_skill_start"}}},
+        {"global_buff_normal", {{"atk", .05},{"max_stack_cnt",40}}, {{"key","atk_up_on_skill_start[stacked]"}}},
+        {"global_buff_normal", {{"damage_scale",3}}, {{"key","rogue_6_char_first_damage"}}},
+        {"global_buff_normal", {{"atk",.08}}, {{"key","rogue_6_relic_inventory"}}}
+    }}};
+    Scenario t;
+    t.atk = 100; t.hits = 2; t.first_frame = 0; t.duration = 2;
+    auto rep = calculate(run, {});
+    CHECK(near(window(t, {}, rep).total, 165 * 4 + 105 * 2));
+    CHECK(near(solve(t, {}, rep, false).atk, 100));
+    Conditions env; env.uses = 60; env.fresh_enemy = false; env.scrap = 3;
+    auto result = window(t, {}, calculate(run, {}, env));
+    CHECK(result.count == 2 && near(result.total, 384*2 + 324*2));
+    t.first_frame = 60;
+    CHECK(window(t, {}, rep).count == 0);
+    t.automatic = true;
+    BonusReport sp;
+    sp.attributes["char_skill_cost_mul"].scale = .5;
+    sp.attributes["modify_sp[born]"].flat = 3;
+    sp.attributes["modify_sp_recover[normal]"].flat = .2;
+    CHECK(near(window(t, {}, sp).off, 12.5) && near(window(t, {}, sp).delay, 10));
 }
 
 void test_catalog() {
@@ -147,7 +197,7 @@ void test_catalog() {
     s.atk = 630;
     s.preset(op.skills.at(0));
     CHECK(s.hits == 5 && s.cooldown == 30);
-    CHECK(near(solve(s, c.stages[0].rows[0], {}, true).dps, (693-200)*5/.89));
+    CHECK(near(solve(s, c.stages[0].rows[0], {}, true).dps, (693-200)*5/.9));
     for (std::string bad : {"test", "IS_STATS_V2\n", "IS_STATS_V2\nT\t0\tNaN\nEND\t0\t1\n",
                             "IS_STATS_V2\nS\ta\tb\tc\td\t5\t1\t1\nEND\t1\t1\n"}) {
         std::istringstream stream(bad);
@@ -175,6 +225,47 @@ void verify_local(const wchar_t* path) {
     CHECK(near(hp("ro5_e_1_1","enemy_1395_dhxts"), 2040));
     CHECK(near(hp("ro5_e_1_1","enemy_1396_dhdts"), 22800));
     CHECK(c.ops.at("char_103_angel").phases.at(2).attack(90, 50) == 630);
+    CHECK(near(hp("ro5_sv_1","enemy_10078_mprein_2"), 16000));
+    run.topic = "rogue_6";
+    CHECK(near(hp("ro6_t_8","enemy_10077_mpbarr"), 6000));
+    int sky = 0, resident = 0;
+    for (auto& stage : c.stages) {
+        if (stage.kind() == Kind::sky) ++sky;
+        if (stage.kind() == Kind::resident) ++resident;
+    }
+    CHECK(sky >= 42 && resident == 8);
+    auto standard = [&](const char* id, const char* module, int slot) {
+        const auto& p = c.ops.at(id);
+        Scenario t;
+        for (auto& m : p.modules) if (m.id == module && m.level == 3)
+            t.training(p, 2, 90, 50, 1, &m);
+        for (auto& skill : p.skills)
+            if (skill.rank == 10 && skill.index == slot) t.preset(skill);
+        return t;
+    };
+    auto a = standard("char_103_angel", "uniequip_003_angel", 3);
+    auto w = window(a, {}, {});
+    CHECK(a.atk == 673 && a.hits == 5);
+    CHECK(solve(a, {}, {}, true).frames == 20);
+    CHECK(w.count == 23 && near(w.total, 90242.57) && std::round(w.dps) == 6016);
+    CHECK(near(w.off, 30) && near(w.delay, 10));
+    auto b = standard("char_103_angel", "uniequip_003_angel", 2);
+    CHECK(window(b, {}, {}).count == 18 && near(window(b, {}, {}).dps, 4280.28));
+    auto v = standard("char_172_svrash", "uniequip_002_svrash", 3);
+    CHECK(near(window(v, {}, {}).total, 68493.425));
+    CHECK(near(solve(v, {}, {}, true).extra, 270.725));
+    CHECK(c.ops.at("char_103_angel").bonus(4, nullptr).atk == 27);
+    CHECK(c.ops.at("char_103_angel").references.size() == 30);
+    const auto& ref = c.ops.at("char_103_angel").references.back();
+    CHECK(ref.skill.rank == 10 && ref.description.find("110%") != std::string::npos);
+    auto regular = [&](const char* id) {
+        Scenario s;
+        s.training(c.ops.at(id), 2, 90, 50, 1, nullptr);
+        return s;
+    };
+    CHECK(regular("char_010_chen").basic_hits == 2);
+    CHECK(regular("char_350_surtr").talent_mr == 20);
+    CHECK(solve(regular("char_172_svrash"), {}, {}, false).dps > 0);
     std::printf("IS Stats: %zu profiles and %zu stages\n", c.ops.size(), c.stages.size());
 }
 
@@ -193,6 +284,7 @@ void test_estimate() {
 int wmain(int argc, wchar_t** argv) {
     try {
         test_filters();
+        test_scenarios();
         test_theory();
         test_catalog();
         if (argc == 2) verify_local(argv[1]);

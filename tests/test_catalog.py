@@ -5,7 +5,7 @@ import unittest
 from collections import Counter
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "is_stats"))
-from export_catalog import enemy, stage_enemies
+from export_catalog import enemy, stage_enemies, description
 
 
 def field(value, defined=True):
@@ -42,6 +42,16 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(preview(2)[-1], 2)
         self.doc["waves"] = []
         self.assertEqual(preview(1)[-1], 0)
+
+    def test_branch_only(self):
+        self.doc["waves"] = []
+        self.doc["branches"] = {"optional": {"phases": [{"actions": [{"actionType": 0, "key": "a"}]}]}}
+        self.assertEqual(next(stage_enemies(self.doc, 1, self.db, Counter()))[-1], 1)
+
+    def test_skill_numbers(self):
+        text = {"description": "<@ba.vup>{attack@times}</> hits at {atk:0%} DEF -{-def:0%}"}
+        self.assertEqual(description(text, {"attack@times": 5, "atk": 1.1, "def": -.7}),
+                         "5 hits at 110% DEF -70%")
 
     def test_missing_level(self):
         self.ref["level"] = 5

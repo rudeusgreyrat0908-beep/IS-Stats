@@ -9,10 +9,16 @@ struct Panel {
     std::string selected, loaded, focus, topic, preset;
     std::uint32_t target = 0;
     int profession = 0, position = 0;
-    bool filter_role = false, hidden = false, pending_only = false;
+    bool filter_role = false, hidden = false;
+    Group filter = Group::all;
+    Kind kind = Kind::ordinary;
+    Conditions triggers;
+    std::optional<Operator> observed;
     bool follow = true, auto_grade = true, show_all = false, open_node = false;
     bool in_battle = false;
-    int stage = -1, row = -1, grade = 0;
+    int stage = -1, row = -1, grade = -1, floor = 0;
+    bool auto_floor = true, edited = false;
+    int potential = 1, module = -1, reference = -1;
     float extra_hp = 100;
     int phase = 0, level = 1, trust = 0;
     Scenario input;
@@ -26,6 +32,7 @@ struct Panel {
     void nodes(const Snapshot& data);
     void sync(const Snapshot& data);
     void load_profile(const Profile& p);
+    void choose_skill(const Skill& s);
     void choose_stage(int index);
     Enemy projected(const Run& run, int index) const;
 };
