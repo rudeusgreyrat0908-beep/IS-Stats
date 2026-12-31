@@ -1,0 +1,99 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4a8e768..5743466 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -107,6 +107,10 @@ ark_wide_entry_point(ArkFrameworkLoader ArkFrameworkHost)
+ add_library(damage_meter SHARED ${ARK_DAMAGE_METER_SOURCES})
+ target_link_libraries(damage_meter PRIVATE ark_headers ArkImGui user32)
+ ark_output_directory("${ARK_DIST_DIRECTORY}/plugins" damage_meter)
++file(GLOB ARK_IS_SOURCES CONFIGURE_DEPENDS plugins/is_stats/*.cpp)
++add_library(is_stats SHARED ${ARK_IS_SOURCES} plugins/common/il2cpp_runtime.cpp)
++target_link_libraries(is_stats PRIVATE ark_headers ArkImGui)
++ark_output_directory("${ARK_DIST_DIRECTORY}/plugins" is_stats)
+ 
+ # ---------------------------------------------------------------------------
+ # Tests
+@@ -119,6 +123,17 @@ if(BUILD_TESTING)
+ 
+   add_executable(damage_meter_tests tests/damage_meter_tests.cpp)
+   target_link_libraries(damage_meter_tests PRIVATE ark_headers)
++  add_executable(is_stats_tests tests/is_stats_tests.cpp plugins/is_stats/bonuses.cpp)
++  target_link_libraries(is_stats_tests PRIVATE ark_headers)
++  ark_output_directory("${ARK_TEST_DIRECTORY}" is_stats_tests)
++  ark_wide_entry_point(is_stats_tests)
++  add_test(NAME is_stats_model COMMAND is_stats_tests)
++  add_executable(is_stats_ui_tests tests/is_stats_ui_tests.cpp plugins/is_stats/panel.cpp
++    plugins/is_stats/bonuses.cpp)
++  target_link_libraries(is_stats_ui_tests PRIVATE ark_headers ArkImGui)
++  ark_output_directory("${ARK_DIST_DIRECTORY}" is_stats_ui_tests)
++  ark_wide_entry_point(is_stats_ui_tests)
++  add_test(NAME is_stats_panels COMMAND is_stats_ui_tests)
+ 
+   add_executable(lifecycle_tests tests/lifecycle_tests.cpp
+     $<TARGET_OBJECTS:ark_plugin_runtime> $<TARGET_OBJECTS:ark_native_hooks>)
+diff --git a/build.ps1 b/build.ps1
+index 6bcdbfa..a9346d0 100644
+--- a/build.ps1
++++ b/build.ps1
+@@ -186,6 +186,9 @@ if ($Target -eq 'Tests' -or ($Target -eq 'All' -and -not $SkipTests)) {
+ 
+     New-Executable (Join-Path $TestDirectory 'damage_meter_tests.exe') @(
+         Invoke-Compile 'tests\damage_meter_tests.cpp')
++    New-Executable (Join-Path $TestDirectory 'is_stats_tests.exe') @(
++        Invoke-Compile 'tests\is_stats_tests.cpp'
++        Invoke-Compile 'plugins\is_stats\bonuses.cpp')
+ 
+     $fixture = 'tests\fixtures\fixture_plugin.cpp'
+     New-SharedLibrary (Join-Path $TestDirectory 'fixture.dll') @(Invoke-Compile $fixture)
+@@ -219,6 +222,7 @@ if ($Target -eq 'Tests' -or ($Target -eq 'All' -and -not $SkipTests)) {
+     New-Executable (Join-Path $TestDirectory 'native_hook_tests.exe') $nativeHookObjects
+ 
+     Invoke-Test 'damage_meter_tests'
++    Invoke-Test 'is_stats_tests'
+     Invoke-Test 'lifecycle_tests' @($TestDirectory)
+     Invoke-Test 'native_hook_tests' @($TestDirectory)
+ }
+@@ -260,6 +264,18 @@ if ($Target -ne 'Tests') {
+         @(Get-Sources 'plugins\common'))
+     New-SharedLibrary (Join-Path $PluginDirectory 'damage_meter.dll') $damageMeterObjects @(
+         $ImGuiImportLibrary, '-luser32')
++    $isObjects = Invoke-CompileAll (@(Get-Sources 'plugins\is_stats') +
++        @('plugins\common\il2cpp_runtime.cpp'))
++    New-SharedLibrary (Join-Path $PluginDirectory 'is_stats.dll') $isObjects @(
++        $ImGuiImportLibrary)
++    if ($Target -eq 'All' -and -not $SkipTests) {
++        New-Executable (Join-Path $TestDirectory 'is_stats_ui_tests.exe') @(
++            Invoke-Compile 'tests\is_stats_ui_tests.cpp'
++            Invoke-Compile 'plugins\is_stats\panel.cpp'
++            Invoke-Compile 'plugins\is_stats\bonuses.cpp') @($ImGuiImportLibrary)
++        Copy-Item -LiteralPath (Join-Path $Dist 'ArkImGui.dll') -Destination $TestDirectory -Force
++        Invoke-Test 'is_stats_ui_tests'
++    }
+ }
+ 
+ $LocalBuild = Join-Path $Root 'build.local.ps1'
+diff --git a/src/core/overlay_renderer.cpp b/src/core/overlay_renderer.cpp
+index c47b3d9..826a9b9 100644
+--- a/src/core/overlay_renderer.cpp
++++ b/src/core/overlay_renderer.cpp
+@@ -20,8 +20,9 @@ constexpr char kFontPath[] = "C:\\Windows\\Fonts\\msyh.ttc";
+ constexpr float kFontSize = 18.f;
+ constexpr int kFontAtlasWidth = 4096;
+ 
+-bool is_application_window(const DXGI_SWAP_CHAIN_DESC& desc) {
+-    if (!desc.OutputWindow || !IsWindowVisible(desc.OutputWindow)) {
++bool is_application_window(const DXGI_SWAP_CHAIN_DESC& desc, bool test_host) {
++    // The standalone replay host can run its D3D11 self-test in a hidden window.
++    if (!desc.OutputWindow || (!test_host && !IsWindowVisible(desc.OutputWindow))) {
+         return false;
+     }
+     DWORD process_id = 0;
+@@ -61,7 +62,7 @@ void load_overlay_font(ImGuiIO& io) {
+ 
+ bool Overlay::bind(IDXGISwapChain* chain) {
+     DXGI_SWAP_CHAIN_DESC desc{};
+-    if (FAILED(chain->GetDesc(&desc)) || !is_application_window(desc)) {
++    if (FAILED(chain->GetDesc(&desc)) || !is_application_window(desc, plugins_.test_host())) {
+         return false;
+     }
+     ID3D11Device* device = nullptr;
