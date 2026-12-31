@@ -1,0 +1,6 @@
+*.tsv
+__pycache__/
+*.pyc
+build/
+dist/
+.tools/
