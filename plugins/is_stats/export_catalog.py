@@ -116,6 +116,37 @@ def skill_details(skill, entry, p):
             int(p.get("attack@another_trigger_time") or 0) if ammo else 0)
 
 
+def extra_stats(lo, hi, trust):
+    for key in ("maxHp", "def", "magicResistance"):
+        yield from (lo.get(key) or 0, hi.get(key) or 0, trust.get(key) or 0)
+    yield hi.get("blockCnt") or 0
+
+
+def summons(key, op, chars, slot, skill):
+    if op.get("subProfessionId") != "summoner":
+        return
+    tid = skill.get("overrideTokenKey") or next(iter(op.get("displayTokenDict") or {}), "")
+    if tid not in chars:
+        return
+    token = chars[tid]
+    # The number of cards held and the simultaneous deployment cap differ.
+    for phase, part in enumerate(token["phases"]):
+        frames = part["attributesKeyFrames"]
+        lo, hi = frames[0]["data"], frames[-1]["data"]
+        if not hi.get("baseAttackTime"):
+            continue
+        talent = [x for x in op["talents"][0]["candidates"]
+                  if x["unlockCondition"]["phase"] <= phase and not x["requiredPotentialRank"]][-1]
+        n = int(next(v["value"] for v in talent["blackboard"] if v["key"] == "cnt"))
+        cap = re.search(r"最多同时部署(\d+)", talent["description"])
+        if cap:
+            n = min(n, int(cap[1]))
+        yield ("U", key, slot, phase, tid, token["name"], POSITIONS.get(token["position"], "all"),
+               n, int("法术" in (token.get("description") or "")), frames[-1]["level"],
+               lo.get("atk") or 0, hi.get("atk") or 0, hi["baseAttackTime"], hi["attackSpeed"] or 100,
+               *extra_stats(lo, hi, {}))
+
+
 def operators(chars, favor, skills, equips=None, equip_info=None):
     modules = {}
     for mid, cfg in (equip_info or {}).get("equipDict", {}).items():
@@ -124,7 +155,9 @@ def operators(chars, favor, skills, equips=None, equip_info=None):
             if not mid.startswith("uniequip_001_"):
                 modules.setdefault(cfg.get("tmplId") or cfg["charId"], []).append(
                     (mid, row["equipLevel"], cfg.get("uniEquipName") or mid,
-                     attrs.get("atk", 0), attrs.get("attack_speed", 0), cfg.get("unlockLevel") or 0))
+                     attrs.get("atk", 0), attrs.get("attack_speed", 0), cfg.get("unlockLevel") or 0,
+                     attrs.get("max_hp", 0), attrs.get("def", 0), attrs.get("magic_resistance", 0),
+                     (cfg.get("typeIcon") or "-").upper(), row.get("tokenAttributeBlackboard") or {}))
     for frame in favor["favorFrames"]:
         yield "T", frame["level"], frame["data"]["battlePhase"]
     for key, op in chars.items():
@@ -144,21 +177,27 @@ def operators(chars, favor, skills, equips=None, equip_info=None):
                    POSITIONS.get(op["position"], ""), op.get("subProfessionId") or "",
                    phase, frames[-1]["level"], lo["atk"] or 0, hi["atk"],
                    hi["baseAttackTime"], hi["attackSpeed"], trust.get("atk") or 0,
-                   trust.get("attackSpeed") or 0)
+                   trust.get("attackSpeed") or 0, *extra_stats(lo, hi, trust))
         if not present:
             continue
         for potential, rank in enumerate(op.get("potentialRanks") or [], 2):
             attrs = (rank.get("buff") or {}).get("attributes") or {}
             flat = {i["attributeType"]: i["value"] for i in attrs.get("attributeModifiers") or []
                     if i["formulaItem"] == 0}
-            if 1 in flat or 7 in flat:
-                yield "P", key, potential, flat.get(1, 0), flat.get(7, 0)
+            if flat.keys() & {0, 1, 2, 3, 7}:
+                yield "P", key, potential, *(flat.get(a, 0) for a in (1, 7, 0, 2, 3))
         for row in modules.get(key, []):
-            yield "M", key, *row
+            yield "M", key, *row[:-1]
+            if op.get("subProfessionId") == "summoner":
+                for tid, data in row[-1].items():
+                    attrs = {e["key"]: e["value"] for e in data or []}
+                    yield ("J", key, tid, *(attrs.get(a, 0) for a in
+                           ("atk", "attack_speed", "max_hp", "def", "magic_resistance", "max_deploy_count")))
         for i, skill in enumerate(op.get("skills") or [], 1):
             sk = skill["skillId"]
             if not sk or sk not in skills:
                 continue
+            yield from summons(key, op, chars, i, skill)
             simple = sk in SKILLS or sk.startswith(
                 ("skcom_atk_up[", "skcom_quickattack[", "skcom_magic_rage["))
             for lvl, entry in enumerate(skills[sk]["levels"], 1):
@@ -168,7 +207,9 @@ def operators(chars, favor, skills, equips=None, equip_info=None):
                        sp.get("spType") or 0, sp.get("spCost") or 0, sp.get("initSp") or 0,
                        entry.get("duration") or 0, p.get("atk") or 0, p.get("attack_speed") or 0,
                        p.get("base_attack_time") or 0, p.get("attack@atk_scale", p.get("atk_scale")) or 1,
-                       *skill_details(skill, entry, p))
+                       *skill_details(skill, entry, p), *(p.get(name) or 0 for name in
+                       ("chen3_s2[respawn_buff].atk", "projectile_min_atk_scale", "hp_ratio",
+                        "attack@damage_scale", "interval", "def", "magic_resistance", "max_hp")))
                 if not simple:
                     continue
                 offset = p.get("base_attack_time", 0)
@@ -207,7 +248,7 @@ def export(path):
             print("\t".join(map(fmt, row)), file=file)
             totals[row[0]] += 1
 
-        print("IS_STATS_V4", file=file)
+        print("IS_STATS_V5", file=file)
         for row in operators(table("character_table"), table("favor_table"), table("skill_table"),
                              table("battle_equip_table"), table("uniequip_table")):
             write(row)

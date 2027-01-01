@@ -5,7 +5,7 @@ import unittest
 from collections import Counter
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "is_stats"))
-from export_catalog import enemy, stage_enemies, description, skill_details
+from export_catalog import enemy, stage_enemies, description, skill_details, summons, extra_stats
 
 
 def field(value, defined=True):
@@ -61,6 +61,29 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(skill_details({}, data, {"attack@trigger_time": 8, "attack@another_trigger_time": 20}),
                          (1, 0, 1, 8, 1, 20))
         self.assertEqual(skill_details({}, {"description": "攻击变为5连射"}, {})[0], 5)
+
+    def test_panel_columns(self):
+        first = {"maxHp": 700, "def": 78}
+        last = {"maxHp": 1000, "def": 123, "magicResistance": 10, "blockCnt": 2}
+        self.assertEqual(tuple(extra_stats(first, last, {"def": 20})),
+                         (700, 1000, 0, 78, 123, 20, 0, 10, 0, 2))
+
+    def test_token_slot_and_cap(self):
+        talent = {"unlockCondition": {"phase": 0}, "requiredPotentialRank": 0,
+                  "description": "可以使用5个召唤物（最多同时部署3个）",
+                  "blackboard": [{"key": "cnt", "value": 5}]}
+        op = {"subProfessionId": "summoner", "talents": [{"candidates": [talent]}],
+              "displayTokenDict": {"token_default": {}}}
+        data = {"atk": 420, "baseAttackTime": 1.5, "attackSpeed": 100, "maxHp": 1234}
+        token = {"name": "测试单位", "position": 2, "description": "造成法术伤害",
+                 "phases": [{"attributesKeyFrames": [{"level": 50, "data": data}]}]}
+        result = list(summons("char_test", op, {"token_slot2": token}, 2,
+                              {"overrideTokenKey": "token_slot2"}))
+        self.assertEqual(len(result), 1)
+        self.assertEqual(len(result[0]), 24)
+        self.assertEqual(result[0][2:9], (2, 0, "token_slot2", "测试单位", "ranged", 3, 1))
+        self.assertEqual(result[0][14:16], (1234, 1234))
+        self.assertEqual(list(summons("char_test", op, {}, 1, {})), [])
 
     def test_missing_level(self):
         self.ref["level"] = 5

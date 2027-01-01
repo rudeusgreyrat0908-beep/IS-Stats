@@ -6,7 +6,7 @@
 
 using namespace ark::is_stats;
 
-int wmain() {
+int wmain(int argc, wchar_t** argv) {
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     auto& io = ImGui::GetIO();
@@ -29,11 +29,16 @@ int wmain() {
         {"switch", "闪避加攻", "", 1, {{"global_buff_normal", {{"atk", 1.3}}, {{"key", "rogue_2_attr_up[evade]"}}}}},
         {"unknown", "conditional", "", 1, {{"custom_condition"}}}
     };
+    view.run.outside.push_back({"rogue_5_copper_F_10_a","通宝","通宝示例","<color=#2fac78>加攻</color>",
+                               "已投出",{"rogue_5_copper_buff_F_10_a"},true,2});
+    add_forecast(view.run,view.run.outside.front(),{"rogue_5_copper_buff_F_10_a","","",1,
+                 {{"layer_char_attribute_mul",{{"atk",.20}},{{"trig_type","TAKE_OUT"}}}}});
     Operator op{"char_103_angel", "能天使", {"sniper", "ranged"}, "skchr_angel_3", true};
     op.interval = 1.;
     op.raw = {1673, 621, 201, 0, 100};
     op.current = {1840.3, 658.26, 201, 0, 112};
     view.units[op.id] = op;
+    view.deployed = {op, op};
     view.enemies = {{20, "enemy_1395_dhxts", "田鼷", 3, 4, 1700, 1700, 0, 0},
                     {21, "enemy_1395_dhxts", "田鼷", 3, 4, 915.25, 1700, 0, 0}};
     view.run.roster.emplace(op.id, op);
@@ -44,7 +49,7 @@ int wmain() {
     p.role = op.role;
     p.phases[2] = {90,437,540,1,100,90,0};
     p.skills.push_back({3,"过载模式",10,0,1.1,5,-.11,15,30});
-    for (int page = 0; page < 6; ++page) {
+    for (int page = 0; page < 7; ++page) {
         for (int tick = 0; tick < 3; ++tick) {
             ImGui::NewFrame();
             ImGui::SetNextWindowPos({10, 10});
@@ -56,6 +61,7 @@ int wmain() {
             case 2: panel.damage(view, &op); break;
             case 3: panel.enemies(view); break;
             case 4: panel.nodes(view); break;
+            case 6: panel.combat(view, &op); break;
             case 5: panel.row = 0; panel.damage(view, &op); break;
             }
             ImGui::End();
@@ -133,7 +139,37 @@ int wmain() {
     view.run.started = 79;
     panel.sync(view);
     if (panel.floor || !panel.floor_source.empty() || !panel.triggers.enabled.empty()) return 17;
+    if (argc == 2) {
+        panel.catalog.load(std::filesystem::path(argv[1]));
+        if (!panel.catalog.error.empty()) return 20;
+        for (auto id : {"char_4195_radian", "char_1050_chen3", "char_2023_ling"}) {
+            panel.selected = id;
+            Operator unit{id, panel.catalog.ops.at(id).name, panel.catalog.ops.at(id).role};
+            unit.level = 90; unit.phase = 2; unit.trust = 50; unit.potential = 1;
+            unit.skills_read = true; unit.ranks = {7, 10, 9};
+            if (unit.id == "char_4195_radian") unit.set_module("uniequip_003_radian",3,"本局队伍");
+            view.run.roster[id] = unit;
+            view.battle = false;
+            panel.sync(view);
+            view.battle = true;
+            auto& item = view.run.roster[id];
+            item.module_read = false; item.module.clear(); item.module_level = 0;
+            panel.sync(view);
+            if (unit.module_read && (!panel.observed || panel.observed->module_level != 3)) return 21;
+            ImGui::NewFrame();
+            ImGui::SetNextWindowSize({810, 535});
+            ImGui::Begin("test");
+            panel.damage(view, &unit);
+            panel.combat(view, &unit);
+            ImGui::End();
+            ImGui::Render();
+            if (ImGui::GetDrawData()->TotalVtxCount < 100) return 22;
+            item.module_read = true;
+            panel.sync(view);
+            if (panel.observed->module_level) return 23;
+        }
+    }
     ImGui::DestroyContext();
-    std::puts("IS Stats: populated ImGui window and 4 panels passed");
+    std::puts("IS Stats: populated ImGui window and 5 panels passed");
     return 0;
 }

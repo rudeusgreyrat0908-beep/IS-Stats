@@ -29,6 +29,7 @@ struct Panel {
     void draw(const Snapshot& data, bool test);
     void bonuses(const Run& run, const Operator* op);
     void damage(const Snapshot& data, const Operator* op);
+    void combat(const Snapshot& data, const Operator* op);
     void enemies(const Snapshot& data);
     void nodes(const Snapshot& data);
     void sync(const Snapshot& data);

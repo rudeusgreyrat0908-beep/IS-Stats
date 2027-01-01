@@ -322,11 +322,125 @@ void test_chen(const Catalog& c) {
     CHECK(calculate(run, p.role, options).switches.empty());
 }
 
+void verify_damage(const Catalog& c) {
+    const auto& chen = c.ops.at("char_1050_chen3");
+    Training t(c, chen, nullptr);
+    auto fire = compare_skills(chen, t, {});
+    CHECK(fire.size() == 4 && t.base.atk == 770 && fire[1].hits == 2);
+    const auto& s2 = fire[2];
+    CHECK(s2.parts.size() == 2 && s2.stats.size() == 2);
+    CHECK(s2.parts[0].count == 10 && near(s2.parts[0].total, 41764.8));
+    CHECK(s2.parts[1].count == 5 && near(s2.parts[1].hit, 3180.1));
+    CHECK(near(s2.total, 57665.3) && near(s2.dps, 57665.3 * 30. / 307));
+    CHECK(near(s2.stats[1].atk, 3180.1) && s2.stats[1].hp == 2910 && s2.stats[1].def == 425);
+    CHECK(fire[3].parts.size() == 2 && near(fire[3].parts[0].hit, 770 * 1.13 * 5.8));
+    Enemy high;
+    high.hp = 200000;
+    CHECK(near(compare_skills(chen,t,{},high)[3].hit, 12000));
+    BonusReport haste;
+    haste.attributes["attack_speed"].flat = 100;
+    auto fast = compare_skills(chen,t,haste)[2];
+    CHECK(fast.parts[1].count > 5 && near(fast.parts[0].total, s2.parts[0].total));
+    BonusReport once;
+    once.first_damage = 2;
+    once.opening.push_back({.25, 1});
+    auto first = compare_skills(chen,t,once)[2];
+    CHECK(near(first.parts[1].total, s2.parts[1].total));
+    CHECK(near(first.total, s2.total + s2.hit + 3 * .25 * 770 * 4.8));
+    Operator op;
+    op.id = "char_4195_radian";
+    op.level = 90; op.phase = 2; op.potential = 1; op.trust = 50;
+    op.ranks = {10,10,10}; op.skill_index = 3;
+    CHECK(!op.set_module("uniequip_003_ling", 3, "出战"));
+    CHECK(!op.set_module("uniequip_001_radian", 3, "出战"));
+    CHECK(!op.set_module("uniequip_003_radian", 0, "出战") && !op.module_read);
+    CHECK(op.set_module("uniequip_003_radian", 3, "出战"));
+    const auto& arc = c.ops.at(op.id);
+    Training b(c, arc, &op);
+    CHECK(b.module && b.module->code == "SO-B" && b.base.atk == 551);
+    auto rows = compare_skills(arc,b,{});
+    CHECK(rows[0].stats.size() == 2 && near(rows[0].stats[1].atk,807.12));
+    CHECK(rows[3].parts.size() == 2 && near(rows[3].stats[1].atk,1918.62));
+    CHECK(near(rows[3].parts[1].hit, 1918.62 * 1.35));
+    CHECK(rows[3].stats[1].label.find("×3") != std::string::npos);
+    CHECK(rows[3].total > rows[3].parts.front().total);
+    BonusReport on_cast;
+    on_cast.opening.push_back({.5, 5});
+    on_cast.stacked_atk = .1;
+    auto activated = compare_skills(arc,b,on_cast);
+    CHECK(near(activated[0].total, rows[0].total));
+    CHECK(activated[3].parts[0].total > rows[3].parts[0].total);
+    CHECK(near(activated[3].parts[1].total, rows[3].parts[1].total));
+    CHECK(near(rows[1].stats[0].def, 163 * 1.8));
+    Run run;
+    run.topic = "rogue_5";
+    Conditions opts;
+    opts.radian_stacks = 4;
+    auto stacked = compare_skills(arc,b,{}, {}, &run, opts);
+    CHECK(near(stacked[3].parts[0].total, rows[3].parts[0].total * 2.2));
+    CHECK(near(stacked[3].parts[1].total, rows[3].parts[1].total));
+    run.topic = "rogue_6";
+    CHECK(near(compare_skills(arc,b,{},{},&run,opts)[3].total, rows[3].total));
+    CHECK(op.set_module("uniequip_002_radian", 3, "本局队伍"));
+    Training a(c, arc, &op);
+    CHECK(a.module && a.module->code == "SO-A" && a.base.atk == 529);
+    auto s = compare_skills(arc,a,{})[2];
+    CHECK(near(s.parts[1].hit, 1454.88) && s.parts[1].count == 14 * 3 * 3);
+    op.level = 45;
+    CHECK(!Training(c, arc, &op).module);
+    CHECK(op.set_module("uniequip_002_radian", 3, "场上干员"));
+    CHECK(Training(c, arc, &op).module);
+    int summoners = 0, slots = 0;
+    for (auto& [id, profile] : c.ops) {
+        if (profile.role.branch != "summoner") continue;
+        ++summoners;
+        Training train(c, profile, nullptr);
+        for (auto& line : compare_skills(profile, train, {})) {
+            if (line.slot) ++slots;
+            CHECK(line.parts.size() >= 2 && !line.missing && line.stats.size() >= 2);
+            double total = 0;
+            for (auto& part : line.parts) total += part.total;
+            CHECK(total > 0 && near(line.total, total) && near(line.total, line.seconds * line.dps));
+        }
+    }
+    CHECK(summoners >= 7 && slots >= 17);
+    const auto& ling = c.ops.at("char_2023_ling");
+    op.id = ling.role.id; op.level = 90;
+    CHECK(op.set_module("uniequip_002_ling", 3, "出战"));
+    auto dragon = compare_skills(ling, Training(c, ling, &op), {})[3];
+    CHECK(dragon.parts.size() == 4 && dragon.parts.back().count == 240);
+    CHECK(dragon.stats[2].label.find("×3") != std::string::npos);
+    // ArkStudio, E2 L90 P1 SUM-Y3. Higher form, before and during S3.
+    const auto off = compare_skills(ling, Training(c,ling,&op), {})[0].stats.at(2);
+    CHECK(near(off.hp,7714) && near(off.atk,1589.4) && near(off.def,761.4));
+    CHECK(near(off.mr,20) && near(off.interval,2.3));
+    CHECK(near(dragon.stats[2].atk,2472.4) && near(dragon.stats[2].def,1184.4));
+    const auto& mag = c.ops.at("char_248_mgllan");
+    auto drone = compare_skills(mag, Training(c,mag,nullptr), {})[1];
+    CHECK(drone.parts[1].count == 0 && near(drone.parts[1].total,0));
+    std::printf("IS Stats: Chen S2 %.2f + %.2f = %.2f, %.2f DPS, %d summoners / %d skills\n",
+        s2.parts[0].total, s2.parts[1].total, s2.total, s2.dps, summoners, slots);
+}
+
 void verify_local(const wchar_t* path) {
     Catalog c;
     c.load(std::filesystem::path(path));
     CHECK(c.error.empty());
     test_chen(c);
+    verify_damage(c);
+    Run spike; spike.topic = "rogue_4"; spike.focus = "ro4_n_4_10";
+    auto& encounter = c.stages.at(c.match(spike));
+    spike.sources.push_back(inspiration("rogue_4_fragment_F_25"));
+    bool verified_spike = false;
+    for (const auto& unit : encounter.rows) {
+        auto base = preview(unit, encounter, 1, {}, 1, 4);
+        auto buffed = preview(unit, encounter, 1, calculate(spike,{}), 1, 4);
+        if (unit.id == "enemy_2073_skzrck") {
+            CHECK(near(base.hp, 42500) && near(buffed.hp,21250));
+            verified_spike = true;
+        } else CHECK(near(base.hp, buffed.hp));
+    }
+    CHECK(verified_spike);
     size_t ranks = 0, slots = 0;
     for (const auto& [id, profile] : c.ops) {
         Training sample(c,profile,nullptr);
@@ -401,6 +515,84 @@ void verify_local(const wchar_t* path) {
     std::printf("IS Stats: %zu profiles and %zu stages\n", c.ops.size(), c.stages.size());
 }
 
+void test_outside() {
+    Run run;
+    run.topic = "rogue_4";
+    const Role role{"warrior", "melee"};
+    Outside item{"rogue_4_fragment_F_14", "灵感", "兴亡"};
+    CHECK(!add_forecast(run,item,inspiration(item.id)));
+    item.selected = true;
+    CHECK(add_forecast(run,item,inspiration(item.id)));
+    CHECK(!add_forecast(run,item,inspiration(item.id)));
+    CHECK(near(calculate(run,role).get("atk").apply(100),130));
+    CHECK(near(calculate(run,role).get("max_hp").apply(100),150));
+    run.sources.clear();
+    item.id = "rogue_4_fragment_F_04";
+    CHECK(add_forecast(run,item,inspiration(item.id)));
+    Conditions on;
+    on.enabled[item.id] = true;
+    CHECK(calculate(run,role).get("field.attack_speed").flat == 0);
+    CHECK(calculate(run,role,on).get("field.attack_speed").flat == 50);
+    CHECK(calculate(run,{"sniper","ranged"},on).get("field.attack_speed").flat == 0);
+    run.sources.clear();
+    item.id = "rogue_4_fragment_F_25";
+    CHECK(add_forecast(run,item,inspiration(item.id)));
+    Enemy e; e.max_hp = 1000; e.name = "年代之刺";
+    CHECK(near(calculate(run,role).spike_hp, .5));
+    CHECK(near(preview(e, Stage{"rogue_4"}, 1, calculate(run,role)).hp, 425));
+    CHECK(near(preview(e, Stage{"rogue_4"}, 2, calculate(run,role)).hp, 450));
+    e.name = "其他敌人";
+    CHECK(near(preview(e, Stage{"rogue_4"}, 1, calculate(run,role)).hp, 850));
+    run.sources.clear();
+    run.topic = "rogue_5";
+    Outside coin{"rogue_5_copper_F_10_b","通宝","test"};
+    coin.layer = 2;
+    Source s{"rogue_5_copper_buff_F_10_a", "", "", 1,
+        {{"layer_char_attribute_mul", {{"atk",.2}}, {{"trig_type","TAKE_OUT"}}},
+         {"copper_unlock_layer", {{"max",3}}, {{"trig_type","TAKE_OUT"}}}}};
+    CHECK(!add_forecast(run,coin,s));
+    coin.selected = true;
+    CHECK(add_forecast(run,coin,s));
+    CHECK(near(calculate(run,role).get("atk").percent,.4));
+    run.sources.clear();
+    coin.layer = 6;
+    CHECK(add_forecast(run,coin,s));
+    CHECK(near(calculate(run,role).get("atk").percent,.6));
+    run.in_battle = true;
+    run.sources.clear();
+    CHECK(!add_forecast(run,coin,s));
+    s.effects[0].active_layer = 3;
+    run.sources.push_back(s);
+    CHECK(near(calculate(run,role).get("atk").percent,.6));
+    run.sources[0].effects[0].inactive = true;
+    CHECK(!calculate(run,role).get("atk").percent);
+    run = {};
+    run.topic = "rogue_3";
+    Outside song{"node_effect_R_E1_a","密文板","歌唱"};
+    song.selected = true;
+    CHECK(add_forecast(run,song,{song.id,"","",1,{{"char_attribute_add",{{"attack_speed",50}}}}}));
+    CHECK(calculate(run,role).get("attack_speed").flat == 50);
+    run.focus = "ro3_n_1_1";
+    CHECK(near(preview_bonuses(run,Stage{"rogue_3","ro3_n_1_1"}).get("attack_speed").flat,50));
+    CHECK(near(preview_bonuses(run,Stage{"rogue_3","ro3_n_1_2"}).get("attack_speed").flat,0));
+    Run sky;
+    sky.topic = "rogue_5";
+    Source curse{"rogue_5_copper_buff_B_02_a"};
+    Effect eff{"global_buff_normal", {{"max_hp",1.1}}, {{"key","enemy_max_hp_down"},
+           {"selector.enemy_level_type","ELITE"},{"trig_type","TAKE_OUT"}}};
+    curse.effects.push_back(eff);
+    eff.numbers["max_hp"] = 1.2;
+    for (auto key : {"BATTLE","BATTLE_HARD"}) {
+        eff.strings["validator.roguelike_sky_zone_event_type"] = key;
+        curse.effects.push_back(eff);
+    }
+    sky.sources.push_back(curse);
+    CHECK(near(preview_bonuses(sky,Stage{"rogue_5","ro5_n_1_1"}).enemy_stat(1,"max_hp").apply(1000),1100));
+    CHECK(near(preview_bonuses(sky,Stage{"rogue_5","ro5_sv_1"}).enemy_stat(1,"max_hp").apply(1000),1300));
+    CHECK(near(preview_bonuses(sky,Stage{"rogue_5","ro5_sv_1"}).enemy_stat(0,"max_hp").apply(1000),1000));
+    CHECK(outside_kind(song.id) == "密文板" && outside_kind("rogue_6_feature_scrap_P_04") == "加工品");
+}
+
 void test_estimate() {
     Enemy e;
     e.def = 200;
@@ -422,6 +614,7 @@ int wmain(int argc, wchar_t** argv) {
         test_catalog();
         if (argc == 2) verify_local(argv[1]);
         test_estimate();
+        test_outside();
         std::printf("IS Stats: %d checks passed\n", checks);
         return 0;
     } catch (const std::exception& ex) {

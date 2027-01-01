@@ -92,7 +92,7 @@ ARK_EXPORT const ArkPluginInfoV1* ark_plugin_query() {
     // This framework revision pumps game tasks from damage_meter. No event service is consumed.
     static constexpr const char* deps[] = {"damage_meter.dll"};
     static const ArkPluginInfoV1 info{sizeof(ArkPluginInfoV1), ARK_ABI_VERSION, IMGUI_VERSION_NUM,
-        "IS Stats / 集成战略", "0.4.0", "IS Stats", ARK_PLUGIN_DEFAULT, deps, 1};
+        "IS Stats / 集成战略", "0.5.0", "IS Stats", ARK_PLUGIN_DEFAULT, deps, 1};
     return &info;
 }
 

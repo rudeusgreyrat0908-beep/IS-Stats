@@ -81,9 +81,25 @@ State apply(const Run& run, const Role& role, const Source& src, const Effect& e
     const bool aura = sub == "rogue_3_relic_book_4" || sub == "rogue_3_relic_book_6";
     if ((!aura && !matches(tag(e, "selector.profession"), role.profession)) ||
         !matches(tag(e, "selector.buildable"), role.position)) return State::mismatch;
+    const bool sky = run.focus.starts_with("ro5_sv_") || lower(run.level_id).find("rogue5_sv-") != std::string::npos;
+    const bool boss = run.focus.starts_with("ro5_b_") || lower(run.level_id).find("rogue5_b-") != std::string::npos;
     const bool random = e.key == "layer_char_random_target_attribute";
     const bool by_layer = e.key.starts_with("layer_") || e.key == "level_init_cost_add_by_layer";
     for (const auto& [key, val] : e.strings) {
+        if (key == "trig_type" && lower(val) == "take_out" && outside_kind(src.id) == "通宝") continue;
+        if (src.id.starts_with("rogue_5_copper_buff_") && sub.starts_with("enemy_")) {
+            if (key == "validator.roguelike_event_type" && lower(val) == "battle_boss") {
+                if (!boss) return State::inactive;
+                continue;
+            }
+            if (key == "validator.roguelike_sky_zone_event_type" &&
+                (lower(val) == "battle" || lower(val) == "battle_hard")) {
+                // The two sky validators carry identical modifiers in the copper table.
+                // On the map use one copy. In combat use the instantiated handler.
+                if (!sky || (!e.active_layer && lower(val) != "battle")) return State::inactive;
+                continue;
+            }
+        }
         if (key == "selector.profession" || key == "selector.buildable") continue;
         if (key == "selector.enemy_level_type" && rank && sub.starts_with("enemy_") && sub.ends_with("_down")) continue;
         if (key == "selector.char" || key == "selector.sub_profession") {
@@ -160,6 +176,31 @@ State apply(const Run& run, const Role& role, const Source& src, const Effect& e
             auto it = e.numbers.find(std::string("multiplier@") + attr);
             if (it != e.numbers.end()) out.attributes[attr].percent += it->second * stacks(*n);
         }
+        return State::counted;
+    }
+    if (k == "inspiration_spike") { out.spike_hp = .5; return State::counted; }
+    if (k == "inspiration_on_damage" || k == "inspiration_random") {
+        if (!enabled(k == "inspiration_random" ? "被选中的三名干员之一" : "受伤后 5 秒内"))
+            return State::triggered;
+        out.attributes["field.attack_speed"].flat += val("attack_speed");
+        out.attributes["field.def"].percent += val("def");
+        out.attributes["field.magic_resistance"].flat += val("magic_resistance");
+        return State::counted;
+    }
+    if (k == "global_buff_normal" && sub == "rogue_5_left_or_right_most_tile_col[attri_up]") {
+        const bool both = src.id.find("_F_09_") != std::string::npos;
+        if (both && val("sequence_select") == 1) return State::inactive;
+        if (!enabled(both ? "最左或最右列化境地块" :
+            val("sequence_select") == 1 ? "最左列化境地块" : "最右列化境地块")) return State::triggered;
+        out.attributes["field.atk"].percent += val("atk");
+        out.attributes["field.def"].percent += val("def");
+        out.attributes["field.max_hp"].percent += val("max_hp");
+        out.attributes["field.attack_speed"].flat += val("attack_speed");
+        return State::counted;
+    }
+    if (k == "global_buff_normal" && sub == "rogue_5_character_sp_zone_attri_up") {
+        if (!enabled("岁兽残识内", sky)) return State::triggered;
+        out.attributes["field.attack_speed"].flat += val("attack_speed");
         return State::counted;
     }
     if (k == "global_buff_normal" || k == "char_ability_new") {
@@ -425,6 +466,51 @@ const char* reason(const Effect& e) {
     if (e.numbers.contains("duration")) return "仅在效果持续期间生效";
     if (e.strings.contains("stack_by_res")) return "随持有资源叠层";
     return "按藏品说明触发，常驻属性不含此效果";
+}
+
+bool add_forecast(Run& run, const Outside& row, Source src) {
+    if (run.in_battle || !row.selected || src.id.empty() || src.effects.empty()) return false;
+    if (std::any_of(run.sources.begin(), run.sources.end(),
+        [&](const auto& existing) { return existing.id == src.id; })) return false;
+    if (row.layer >= 0) src.layer = row.layer;
+    if (row.kind == "通宝") {
+        // The stored counter can represent draws, exchanges, or inventory size.
+        // Only the draw counter is known to start at one on a drawn coin.
+        for (auto& e : src.effects) if (e.key == "copper_unlock_layer") {
+            if (!e.strings.contains("trig_layer")) src.layer = std::max(1, src.layer);
+            if (auto m = e.numbers.find("max"); m != e.numbers.end() && m->second >= 0)
+                src.layer = std::min(src.layer, int(std::min(m->second, 10000.)));
+        }
+    }
+    src.owned = false;
+    if (!row.name.empty() && !src.id.starts_with("rogue_5_gild_")) src.name = row.name;
+    if (src.usage.empty()) src.usage = row.usage;
+    run.sources.push_back(std::move(src));
+    return true;
+}
+
+Source inspiration(const std::string& id) {
+    // The fragment table stores descriptions separately from battle inputs.
+    Source item{id};
+    item.owned = false;
+    if (!id.starts_with("rogue_4_fragment_F_")) return item;
+    const auto n = id.substr(19);
+    auto attr = [&](const char* key, double value, bool pct = false) {
+        item.effects.push_back({pct ? "char_attribute_mul" : "char_attribute_add", {{key, value}}});
+    };
+    if (n == "02" || n == "19") attr("attack_speed", n == "02" ? 35 : 15);
+    if (n == "04") item.effects.push_back({"inspiration_on_damage", {{"attack_speed",50}},
+                                            {{"selector.buildable", "melee"}}});
+    if (n == "05" || n == "07") attr("base_force_level", n == "05" ? 2 : 1);
+    if (n == "09") item.effects.push_back({"level_char_limit_add", {{"value", 1}}});
+    if (n == "10" || n == "11") attr("max_hp", n == "10" ? .15 : .3, true);
+    if (n == "12" || n == "13" || n == "14") attr("atk", n == "12" ? .1 : n == "13" ? .2 : .3, true);
+    if (n == "14") attr("max_hp", .5, true);
+    if (n == "20") attr("respawn_time", -.2, true);
+    if (n == "21" || n == "22") attr("cost", n == "21" ? -2 : -3);
+    if (n == "25") item.effects.push_back({"inspiration_spike", {{"max_hp", -.5}}});
+    if (n == "26") item.effects.push_back({"inspiration_random", {{"attack_speed",100},{"def",.5},{"magic_resistance",25}}});
+    return item;
 }
 
 BonusReport calculate(const Run& run, const Role& role, const Conditions& triggers) {

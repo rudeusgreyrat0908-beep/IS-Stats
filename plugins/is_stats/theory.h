@@ -32,6 +32,27 @@ inline int effective_floor(const Stage& s, int floor) {
     return std::min(floor, 7);
 }
 
+// A declared cipher is bound to the focused node. Carry global inventory
+// across a manual stage comparison, but never carry a different node's marks.
+inline Run at_node(const Run& run, const Stage& s) {
+    Run copy;
+    copy.topic = run.topic; copy.focus = s.id;
+    copy.gold = run.gold; copy.hope = run.hope;
+    copy.scrap = run.scrap; copy.scrap_limit = run.scrap_limit; copy.scrap_value = run.scrap_value;
+    for (auto& src : run.sources) {
+        if (src.id.starts_with("node_effect_") && (run.topic != s.topic || run.focus != s.id)) continue;
+        copy.sources.push_back(src);
+    }
+    return copy;
+}
+
+inline BonusReport preview_bonuses(const Run& run, const Stage& s) {
+    if (run.in_battle || s.topic != run.topic) return {};
+    if (s.id != run.focus && (s.topic == "rogue_3" || s.topic == "rogue_5"))
+        return calculate(at_node(run, s), {});
+    return calculate(run, {});
+}
+
 // Stage runes have already been applied to the catalogue. Only use the documented
 // broad grade effects below, never apply them to a live unit.
 inline Enemy preview(Enemy e, const Stage& stage, int grade, const BonusReport& report,
@@ -55,6 +76,7 @@ inline Enemy preview(Enemy e, const Stage& stage, int grade, const BonusReport& 
         if (grade >= 14) { hp *= 1.05; def *= 1.05; }
         if (grade >= 15) { hp *= 1.1; def *= 1.1; }
     } else if (stage.topic == "rogue_4") {
+        if (e.name == "年代之刺" || e.name == "饮泣之刺") hp *= report.spike_hp;
         if (grade == 0) hp *= .8;
         if (grade == 1) hp *= .85;
         if (grade == 2) hp *= .9;
@@ -98,7 +120,8 @@ inline Enemy preview(Enemy e, const Stage& stage, int grade, const BonusReport& 
 struct Scenario {
     float atk = 0, speed = 100, time = 1;
     float skill_atk = 0, skill_speed = 0, skill_time = 0;
-    float power = 100, damage = 100, duration = 15, cooldown = 30, initial = 0;
+    double power = 100;
+    float damage = 100, duration = 15, cooldown = 30, initial = 0;
     float field_atk = 0, field_speed = 0, pierce = 0, ignore_mr = 0;
     int hits = 1, type = 0, first_frame = -1, stacks = 25;
     bool apply_stats = true, apply_damage = true, air = false, distant = false;
@@ -107,7 +130,8 @@ struct Scenario {
     int basic_hits = 1;
     double basic_power = 1, talent_mr = 0;
     double talent = 0, haste = 0, arts = 0, elite_power = 1, per_stack = 0;
-    double spare_shot = 0;
+    double spare_shot = 0, inspiration = 0;
+    bool weakness = false;
     bool chen_y3 = false;
     bool angel_x = false, angel_y = false, lord = false, silver_skill = false;
 
@@ -134,7 +158,16 @@ struct Scenario {
         chen_y3 = false;
         spare_shot = 0;
         if (branch == "reaperrange") basic_power = 1.5;
-        if (p.role.id == "char_1013_chen2") {
+        weakness = false;
+        if (p.role.id == "char_1050_chen3") {
+            type = 1;
+            weakness = phase >= 1;
+            if (weakness) {
+                haste = (phase == 2 ? 13 : 8) + (potential >= 5 ? 3 : 0);
+                talent = haste / 100.;
+            }
+            if (mod && mod->id == "uniequip_002_chen3") haste += 8;
+        } else if (p.role.id == "char_1013_chen2") {
             const int x = mod && mod->id == "uniequip_002_chen2" ? mod->level : 0;
             const int y = mod && mod->id == "uniequip_003_chen2" ? mod->level : 0;
             basic_power = x ? 1.6 : 1.5;
@@ -169,7 +202,7 @@ struct Scenario {
         skill_atk = float(100 * s.atk);
         skill_speed = float(s.speed);
         skill_time = float(s.time);
-        power = float(100 * s.scale);
+        power = 100 * s.scale;
         damage = 100;
         hits = s.hits;
         indefinite = s.duration < 0;
@@ -207,7 +240,7 @@ inline Output solve(const Scenario& input, Enemy enemy, const BonusReport& repor
     }
     if (skill && input.chen_y3) { a.percent += .13; speed.flat += 8; }
     if (!skill) speed.flat += stat("field.speed_idle").flat;
-    const double atk = std::max(0., a.apply(base));
+    const double atk = std::max(0., a.apply(base) + input.inspiration);
     const double aspd = std::clamp(speed.apply(input.speed) + input.haste + input.field_speed +
         stat("field.attack_speed").flat + (input.angel_y && !input.air ? 8 : 0), 10., 600.);
     const double seconds = time.apply(input.time) * 100. / aspd;
@@ -231,7 +264,7 @@ inline Output solve(const Scenario& input, Enemy enemy, const BonusReport& repor
         if (skill) factor *= std::max(0.f, input.damage) / 100.;
         return factor;
     };
-    const int type = skill && input.arts_guard ? 1 : std::clamp(input.type, 0, 2);
+    int type = skill && input.arts_guard ? 1 : std::clamp(input.type, 0, 2);
     const int hits = skill ? std::clamp(input.hits, 1, 999) : input.basic_hits;
     double power = skill ? input.power / 100. : input.basic_power;
     if (skill ? input.no_skill : input.no_basic) power = 0;
@@ -239,6 +272,11 @@ inline Output solve(const Scenario& input, Enemy enemy, const BonusReport& repor
     if (input.angel_x && input.air) power *= 1.1;
     if (input.lord && input.distant && !(skill && input.silver_skill)) power *= .8;
     if (enemy.rank == 1 || enemy.rank == 2) power *= input.elite_power;
+    if (input.weakness && type != 2) {
+        const double phy = estimate(atk, interval, enemy, 0, power, hits, multiplier(0)).per_hit;
+        const double mag = estimate(atk, interval, enemy, 1, power, hits, multiplier(1)).per_hit;
+        type = phy > mag ? 0 : 1;
+    }
     const auto d = estimate(atk, interval, enemy, type, power, hits, multiplier(type));
     const double extra = estimate(atk, interval, enemy, 1, power * input.arts, 1, multiplier(1)).per_hit;
     const double volley = d.per_hit * hits + extra;

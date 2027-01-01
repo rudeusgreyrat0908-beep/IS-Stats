@@ -150,6 +150,105 @@ struct View {
         });
     }
 
+    // These inventories are context, not a second copy of the combat input.
+    // Resolve each selected item through its theme's own IDs before forecasting.
+    void outside(Run& run, void* current, void* detail) {
+        if (run.topic != "rogue_3" && run.topic != "rogue_4" &&
+            run.topic != "rogue_5" && run.topic != "rogue_6") return;
+        auto item = [&](std::string id, const char* kind, const char* state, bool selected) -> Outside& {
+            auto& row = run.outside.emplace_back();
+            row.id = id;
+            row.kind = kind;
+            row.status = state;
+            row.selected = selected;
+            Root data(r, lookup(field(detail, "items"), id));
+            if (data.get()) {
+                row.name = text(data.get(), "name");
+                row.usage = text(data.get(), "usage");
+            }
+            return row;
+        };
+        auto attach = [&](Outside& row, const std::string& id) {
+            if (id.empty()) return;
+            row.effects.push_back(id);
+            if (run.in_battle || !row.selected) return;
+            Root def(r, lookup(field(detail, "relics"), id));
+            if (!def.get()) {
+                if (row.kind == "灵感") add_forecast(run, row, inspiration(id));
+                return;
+            }
+            Run tmp;
+            source(tmp, detail, def.get(), id, 1, nullptr, false);
+            if (!tmp.warning.empty()) warn(run.warning, tmp.warning);
+            add_forecast(run, row, std::move(tmp.sources.front()));
+        };
+        Root module(r, field(current, "module"));
+        if (run.topic == "rogue_3") {
+            for (const auto& id : run.attached) {
+                if (!id.starts_with("node_effect_")) continue;
+                auto& row = item(id, "密文板", "所选节点", true);
+                const auto tail = id.rfind('_');
+                if (tail > 12 && tail != std::string::npos) {
+                    const auto key = "rogue_3_totem_" + id.substr(12, tail - 12);
+                    Root tile(r, lookup(field(detail, "items"), key));
+                    if (tile.get()) row.name = text(tile.get(), "name");
+                }
+                attach(row, id);
+            }
+            Root box(r, field(module.get(), "totem"));
+            each(field(box.get(), "totemPiece"), [&](void* piece) {
+                auto id = text(piece, "id");
+                if (!id.empty()) item(id, "密文板", r.get<bool>(piece, "used") ? "已使用" : "持有", false);
+            });
+        } else if (run.topic == "rogue_4") {
+            Root box(r, field(module.get(), "fragment"));
+            Root active(r, field(box.get(), "currInspiration"));
+            const auto id = text(active.get(), "id");
+            const auto inst = text(active.get(), "instId");
+            if (!id.empty()) {
+                auto& row = item(id, "灵感", run.in_battle ? "已使用" : "下次战斗", true);
+                attach(row, id);
+            }
+            dictionary(field(box.get(), "fragments"), [&](void* piece) {
+                const auto key = text(piece, "id");
+                if (!key.starts_with("rogue_4_fragment_F_")) return;
+                if (!inst.empty() && inst == text(piece, "index") && key == id) return;
+                if (!r.get<bool>(piece, "used")) item(key, "灵感", "持有", false);
+            });
+        } else if (run.topic == "rogue_5") {
+            Root db(r, table("RoguelikeTopicDB"));
+            Root m(r, lookup(field(db.get(), "modules"), run.topic));
+            Root defs(r, field(field(m.get(), "copper"), "copperData"));
+            Root box(r, field(module.get(), "copper"));
+            dictionary(field(box.get(), "bag"), [&](void* coin) {
+                const auto id = text(coin, "id");
+                if (id.empty()) return;
+                const bool drawn = r.get<bool>(coin, "isDrawn");
+                auto& row = item(id, "通宝", drawn ? "已投出" : "钱盒内", drawn);
+                row.layer = std::clamp(r.get<int>(coin, "layer"), 0, 10000);
+                if (!drawn) return;
+                Root data(r, lookup(defs.get(), id));
+                // A gilded coin can carry a separate secondary effect.
+                each(field(data.get(), "buffItemIdList"), [&](void* key) { attach(row, r.string(key)); });
+            });
+        } else {
+            Root box(r, field(module.get(), "scrap"));
+            Root vehicle(r, field(box.get(), "activeVehicle"));
+            const auto loaded = text(vehicle.get(), "instId");
+            dictionary(field(box.get(), "inventory"), [&](void* piece) {
+                const auto id = text(piece, "id");
+                if (!id.starts_with("rogue_6_scrap_P_")) return;
+                auto& row = item(id, "加工品", !loaded.empty() && loaded == text(piece, "instId") ?
+                                 "已装载" : "零件箱", false);
+                // Activation also depends on the move and destination. Only
+                // the battle input confirms it. Inventory cannot prove it.
+                row.effects.push_back("rogue_6_feature_" + id.substr(8));
+            });
+        }
+        std::stable_sort(run.outside.begin(), run.outside.end(),
+            [](const Outside& a, const Outside& b) { return a.selected && !b.selected; });
+    }
+
     Run battle_run(void* mode) {
         Run run;
         run.in_battle = true;
@@ -157,6 +256,8 @@ struct View {
         if (!input.get()) throw std::runtime_error("RoguelikeInput unavailable");
         Root meta(r, field(input.get(), "meta"));
         run.topic = text(meta.get(), "topicId");
+        if (run.topic == "rogue_4" && r.class_field(r.checked_class(meta.get()), "hasInspiration"))
+            run.has_inspiration = r.get<bool>(meta.get(), "hasInspiration");
         run.gold = r.get<int>(meta.get(), "gold");
         run.hope = r.get<int>(meta.get(), "remainPopulation");
         if (r.class_field(r.checked_class(meta.get()), "scrapInventoryCount"))
@@ -184,6 +285,8 @@ struct View {
         each(field(input.get(), "extraBuffs"), [&](void* row) {
             source(run, detail.get(), row, text(row, "id"), r.get<int>(row, "layer"), live, false);
         });
+        for (auto& src : run.sources)
+            if (!outside_kind(src.id).empty()) src.owned = false;
         Source outer{"outerBuffs", "本场外围效果"};
         outer.owned = false;
         each(field(input.get(), "outerBuffs"), [&](void* row) {
@@ -249,6 +352,15 @@ struct View {
         if (!active.empty() && !displayed.empty() && active != displayed) return false;
         run.focus = !displayed.empty() ? displayed : !active.empty() ? active : id;
         run.focus_zone = text(model.get(), "zoneId");
+        if (run.topic == "rogue_3") {
+            try {
+                Root node(r, field(model.get(), "focusNode"));
+                each(field(node.get(), "attach"), [&](void* item) {
+                    auto key = r.string(item);
+                    if (!key.empty()) run.attached.push_back(key);
+                });
+            } catch (const std::exception&) { warn(run.warning, "未读到当前节点附加效果"); }
+        }
         Root info(r, field(model.get(), "detailInfo"));
         each(field(info.get(), "battleList"), [&](void* value) {
             auto key = r.string(value);
@@ -288,6 +400,53 @@ struct View {
         op.skills_read = count > 0;
     }
 
+    void battle_module(void* row, Operator& op) {
+        Root list(r, field(row, "uniEquipQueries"));
+        if (!list.get()) return;
+        each(list.get(), [&](void* eq) {
+            const auto id = text(eq, "key");
+            if (id.starts_with("uniequip_001_")) op.module_read = true;
+            if (op.module_level == 0) op.set_module(id, r.get<int>(eq, "level"), "出战");
+        });
+    }
+
+    void troop_module(void* row, Operator& op) {
+        // The active template can be empty. Read the equipped ID, then its
+        // matching level. Never substitute a different unlocked module.
+        const auto current = text(row, "currentTmpl");
+        std::vector<std::string> keys;
+        if (!current.empty()) keys.push_back(current);
+        if (current != op.id) keys.push_back(op.id);
+        if (current.empty()) keys.emplace_back();
+        for (const auto& id : keys) {
+            Root key(r, r.string_new(id.c_str()));
+            Root patch;
+            std::string eq;
+            try {
+                patch = Root(r, lookup(field(row, "tmpl"), id));
+                eq = text(patch.get(), "currentEquip");
+            } catch (const std::exception&) {}
+            if (eq.empty()) {
+                try { eq = r.string(r.call(row, "GetEquipId", {key.get()})); }
+                catch (const std::exception&) { continue; }
+            }
+            if (eq.empty()) continue;
+            if (eq.starts_with("uniequip_001_")) { op.module_read = true; return; }
+            if (!op.module.empty() && op.module != eq) continue;
+            int level = 0;
+            try {
+                Root db(r, patch.get() ? field(patch.get(), "equip") : r.call(row, "GetEquips", {key.get()}));
+                Root info(r, lookup(db.get(), eq));
+                if (info.get()) level = r.get<int>(info.get(), "level");
+            } catch (const std::exception&) {}
+            if (level < 1 || level > 3) {
+                try { level = r.unbox<int>(r.call(row, "GetCurEquipLevel", {key.get()})); }
+                catch (const std::exception&) {}
+            }
+            if (op.set_module(eq, level, "本局队伍")) return;
+        }
+    }
+
     void training(Run& run, void* row, Operator& op) {
         op.level = r.get<int>(row, "level");
         op.phase = r.get<int>(row, "evolvePhase");
@@ -300,25 +459,15 @@ struct View {
                 op.skill_rank = r.get<int>(skill.get(), "level");
                 op.skill = text(skill.get(), "skillId");
             }
-            each(field(row, "uniEquipQueries"), [&](void* eq) {
-                const auto key = text(eq, "key");
-                if (key.empty() || key.starts_with("uniequip_001_")) return;
-                op.module = key;
-                op.module_level = r.get<int>(eq, "level");
-            });
+            battle_module(row, op);
             return;
         }
         op.favor = r.get<int>(row, "favorPoint");
-        op.skill_index = r.unbox<int>(r.call(row, "GetDefaultSkillIndex")) + 1;
+        try { troop_module(row, op); }
+        catch (const std::exception& ex) { warn(run.warning, ex.what()); }
+        try { op.skill_index = r.unbox<int>(r.call(row, "GetDefaultSkillIndex")) + 1; }
+        catch (const std::exception&) {}
         skill_levels(row, op);
-        Root tmpl(r, field(row, "currentTmpl"));
-        Root fallback(r, tmpl.get() ? nullptr : r.string_new(op.id.c_str()));
-        void* key = tmpl.get() ? tmpl.get() : fallback.get();
-        const auto eq = r.string(r.call(row, "GetEquipId", {key}));
-        if (!eq.empty() && !eq.starts_with("uniequip_001_")) {
-            op.module = eq;
-            op.module_level = r.unbox<int>(r.call(row, "GetCurEquipLevel", {key}));
-        }
     }
 
     // Resolve zone keys through the active map, then walk the actual path
@@ -375,11 +524,19 @@ struct View {
         Root game(r, field(current.get(), "game"));
         if (run.topic.empty() || run.topic != text(game.get(), "theme")) return;
         context(run, current.get(), game.get());
+        try {
+            Root detail(r, topic_detail(run.topic));
+            outside(run, current.get(), detail.get());
+        } catch (const std::exception& ex) { warn(run.warning, ex.what()); }
         dictionary(field(field(current.get(), "troop"), "chars"), [&](void* row) {
             auto it = run.roster.find(text(row, "charId"));
             if (it == run.roster.end()) return;
             auto& op = it->second;
             if (op.phase != r.get<int>(row, "evolvePhase") || op.level != r.get<int>(row, "level")) return;
+            if (!op.module_read || (!op.module.empty() && !op.module_level)) {
+                try { troop_module(row, op); }
+                catch (const std::exception& ex) { warn(run.warning, ex.what()); }
+            }
             try { skill_levels(row, op); }
             catch (const std::exception& ex) { warn(run.warning, ex.what()); }
         });
@@ -430,8 +587,11 @@ struct View {
         try { dictionary(relics, [&](void* row) {
             auto id = text(row, "id");
             Root def(r, lookup(field(detail.get(), "relics"), id));
-            source(run, detail.get(), def.get(), id, r.get<int>(row, "layer"), nullptr);
+            const bool regular = outside_kind(id).empty();
+            source(run, detail.get(), def.get(), id, r.get<int>(row, "layer"), nullptr, regular);
         }); } catch (const std::exception& ex) { warn(run.warning, ex.what()); }
+        try { outside(run, current.get(), detail.get()); }
+        catch (const std::exception& ex) { warn(run.warning, ex.what()); }
         try {
             Root chars(r, table("CharacterDB"));
             dictionary(field(field(current.get(), "troop"), "chars"), [&](void* row) {
@@ -468,6 +628,8 @@ struct View {
             op.skill = text(skill.get(), "skillId");
             op.active = r.unbox<bool>(r.call(unit, "get_isInSkillState"));
         }
+        try { battle_module(data.get(), op); }
+        catch (const std::exception&) {}
         op.deployed = true;
         return op;
     }
@@ -504,7 +666,10 @@ struct View {
                 if (!r.unbox<bool>(r.call(unit.get(), friendly ? "get_alive" : "get_isAlive"))) continue;
                 if (friendly) {
                     Operator op = read_operator(unit.get());
-                    if (!op.id.empty()) out.units[op.id] = std::move(op);
+                    if (!op.id.empty()) {
+                        out.deployed.push_back(op);
+                        out.units[op.id] = std::move(op);
+                    }
                 } else {
                     out.enemies.push_back(read_enemy(unit.get()));
                 }
@@ -553,7 +718,11 @@ Snapshot Reader::sample() {
         }
         for (auto& [id, op] : out.units) {
             auto it = out.run.roster.find(id);
-            if (it != out.run.roster.end()) op.role.branch = it->second.role.branch;
+            if (it != out.run.roster.end()) {
+                op.role.branch = it->second.role.branch;
+                if (op.module_level > 0)
+                    it->second.set_module(op.module, op.module_level, "场上干员");
+            }
         }
     }
     return out;

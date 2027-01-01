@@ -87,7 +87,7 @@ void detail(const Source& source, const std::vector<State>& states) {
 
 void switches(const Run& run, const BonusReport& report, Conditions& choices) {
     if (report.switches.empty()) return;
-    ImGui::SeparatorText("条件藏品 · 勾选计入当前干员");
+    ImGui::SeparatorText("条件加成 · 勾选计入当前干员");
     std::set<std::string> listed;
     for (auto& src : run.sources) {
         auto found = report.switches.find(src.id);
@@ -108,6 +108,118 @@ void switches(const Run& run, const BonusReport& report, Conditions& choices) {
         ImGui::SameLine();
         ImGui::TextDisabled("  %s", found->second.hint.c_str());
         ImGui::PopID();
+    }
+}
+
+std::string plain_usage(const std::string& s) {
+    std::string out;
+    for (size_t i = 0; i < s.size();) {
+        if (s[i] == '<' && (s.compare(i, 7, "<color=") == 0 || s.compare(i, 2, "<@") == 0 ||
+                            s.compare(i, 2, "</") == 0 || s.compare(i, 2, "<$") == 0)) {
+            const auto end = s.find('>', i);
+            if (end != std::string::npos) { i = end + 1; continue; }
+        }
+        out += s[i++];
+    }
+    return out;
+}
+
+void outside_table(const Run& run, const Role& role, const Conditions& options, const BonusReport& all) {
+    auto rows = run.outside;
+    for (const auto& src : run.sources) {
+        auto kind = outside_kind(src.id);
+        if (kind.empty()) {
+            if (src.owned || !run.in_battle) continue;
+            kind = "场外";
+        }
+        auto match = std::find_if(rows.begin(), rows.end(), [&](const Outside& x) {
+            return std::find(x.effects.begin(), x.effects.end(), src.id) != x.effects.end() ||
+                   (x.selected && x.id == src.id);
+        });
+        if (match != rows.end()) {
+            if (run.in_battle) { match->selected = true; match->status = "本场输入"; }
+            continue;
+        }
+        rows.push_back({src.id, kind, src.name, src.usage,
+                        run.in_battle ? "本场输入" : "本局", {src.id}, true, src.layer});
+    }
+    if (rows.empty() && !run.has_inspiration) return;
+    if (!ImGui::CollapsingHeader("场外加成", ImGuiTreeNodeFlags_DefaultOpen)) return;
+    if (run.has_inspiration && std::none_of(rows.begin(), rows.end(), [](const auto& x) {
+        return x.kind == "灵感" && x.selected;
+    })) ImGui::TextDisabled("本场已使用灵感，未读到具体名称。");
+    auto draw = [&](bool active) {
+        if (std::none_of(rows.begin(), rows.end(), [&](const auto& x) { return x.selected == active; })) return;
+        if (!ImGui::BeginTable(active ? "external" : "held", 4, flags)) return;
+        ImGui::TableSetupColumn("来源", 0, .9f);
+        ImGui::TableSetupColumn("名称", 0, 1.35f);
+        ImGui::TableSetupColumn("状态", 0, 1.35f);
+        ImGui::TableSetupColumn("效果与当前加成", 0, 4.2f);
+        ImGui::TableHeadersRow();
+        for (const auto& x : rows) {
+            if (x.selected != active) continue;
+            cell("%s", x.kind.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextWrapped("%s", x.name.empty() ? x.id.c_str() : x.name.c_str());
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", x.id.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextWrapped("%s", x.status.c_str());
+            if (x.kind == "通宝" && x.layer > 0) ImGui::TextDisabled("记录 %d 层", x.layer);
+            ImGui::TableNextColumn();
+            Run one;
+            bool counted = false, confirm = false;
+            if (active) {
+                one.topic = run.topic; one.focus = run.focus; one.level_id = run.level_id;
+                one.in_battle = run.in_battle; one.gold = run.gold; one.hope = run.hope;
+                one.scrap = run.scrap; one.scrap_value = run.scrap_value; one.scrap_limit = run.scrap_limit;
+                for (size_t i = 0; i < run.sources.size(); ++i) {
+                    auto& src = run.sources[i];
+                    if (src.id != x.id && std::find(x.effects.begin(), x.effects.end(), src.id) == x.effects.end())
+                        continue;
+                    one.sources.push_back(src);
+                    for (auto st : all.states[i]) {
+                        if (st == State::counted || st == State::timed) counted = true;
+                        if (st == State::triggered) confirm = true;
+                    }
+                }
+            }
+            if (counted) {
+                auto part = calculate(one, role, options);
+                std::string summary;
+                if (part.get("attack_speed").flat || part.get("field.attack_speed").flat ||
+                    part.get("attack_speed").percent || part.get("attack_speed").scale != 1) {
+                    char buf[64];
+                    std::snprintf(buf, sizeof(buf), "攻速 ×%.3f（基准 100）", speed_ratio(Scenario{}, part));
+                    summary = buf;
+                }
+                for (auto& [attr, value] : part.attributes) {
+                    if (attr == "attack_speed" || attr == "field.attack_speed") continue;
+                    if (value.flat == 0 && value.percent == 0 && value.scale == 1) continue;
+                    char buf[100];
+                    auto add = [&](const char* fmt, double n) {
+                        std::snprintf(buf, sizeof(buf), fmt, n);
+                        summary += buf;
+                    };
+                    if (!summary.empty()) summary += "  ";
+                    summary += attr_name(attr);
+                    if (value.flat) add(" %+.4g", value.flat);
+                    if (value.percent) add(" %+.4g%%", value.percent * 100.);
+                    if (value.scale != 1) add(" ×%.3g", value.scale);
+                }
+                ImGui::PushStyleColor(ImGuiCol_Text, teal);
+                ImGui::TextWrapped("已计入  %s", summary.c_str());
+                ImGui::PopStyleColor();
+            } else if (confirm) ImGui::TextDisabled("可在条件栏勾选");
+            else if (active) ImGui::TextDisabled("仅展示");
+            if (!x.usage.empty()) ImGui::TextWrapped("%s", plain_usage(x.usage).c_str());
+        }
+        ImGui::EndTable();
+    };
+    draw(true);
+    const auto held = std::count_if(rows.begin(), rows.end(), [](auto& x) { return !x.selected; });
+    if (held && ImGui::TreeNode("stash", "持有与装载记录（%d）", int(held))) {
+        draw(false);
+        ImGui::TreePop();
     }
 }
 
@@ -195,7 +307,7 @@ void Panel::sync(const Snapshot& data) {
     if (run.floor && *run.floor > 0 && *run.floor <= 7 && run.floor_source != "所选区域") last_floor = *run.floor;
     if (!data.battle) {
         for (const auto& [id, op] : run.roster)
-            if (op.skills_read) map_roster[id] = op;
+            if (run.started) map_roster[id] = op;
     }
     if (in_battle != data.battle) {
         in_battle = data.battle;
@@ -228,12 +340,17 @@ void Panel::sync(const Snapshot& data) {
     auto owned = run.roster.find(selected);
     if (owned == run.roster.end()) return;
     observed = owned->second;
-    if (data.battle && !observed->skills_read && run.started && map_roster.contains(selected)) {
+    if (data.battle && run.started && map_roster.contains(selected)) {
         auto& before = map_roster.at(selected);
         if (before.phase == observed->phase && before.level == observed->level &&
             before.potential == observed->potential) {
-            observed->skills_read = true;
-            observed->ranks = before.ranks;
+            if (!observed->skills_read && before.skills_read) {
+                observed->skills_read = true;
+                observed->ranks = before.ranks;
+            }
+            if (!observed->module_read && before.module_read && before.module_level > 0 &&
+                (observed->module.empty() || observed->module == before.module))
+                observed->set_module(before.module, before.module_level, "本局记录");
         }
     }
 }
@@ -268,7 +385,8 @@ void Panel::draw(const Snapshot& data, bool test) {
         const auto query = lower(op_search);
         auto option = [&](const auto& id) {
             auto name = label(id);
-            if (id == "char_1013_chen2") name += "  火陈 / 水陈";
+            if (id == "char_1050_chen3") name += "  火陈";
+            if (id == "char_1013_chen2") name += "  水陈";
             if (lower(name).find(query) != std::string::npos && ImGui::Selectable(name.c_str(), selected == id)) {
                 selected = id;
                 picked = true;
@@ -302,6 +420,10 @@ void Panel::draw(const Snapshot& data, bool test) {
             damage(data, op);
             ImGui::EndTabItem();
         }
+        if (ImGui::BeginTabItem("作战内面板")) {
+            combat(data, op);
+            ImGui::EndTabItem();
+        }
         if (ImGui::BeginTabItem("节点预览", nullptr, open_node ? ImGuiTabItemFlags_SetSelected : 0)) {
             nodes(data);
             ImGui::EndTabItem();
@@ -321,7 +443,7 @@ void Panel::bonuses(const Run& run, const Operator* op) {
         return;
     }
     if (!run.warning.empty()) ImGui::TextWrapped("部分数据缺失  %s", run.warning.c_str());
-    if (!run.in_battle) ImGui::TextDisabled("地图页仅预估背包。进场后按战斗输入与实际层数更新。");
+    if (!run.in_battle) ImGui::TextDisabled("地图页预估背包与已启用的场外加成，进场后按战斗输入更新。");
     static constexpr const char* prof_ids[] = {"", "pioneer", "warrior", "tank", "sniper",
         "caster", "medic", "support", "special", "token", "trap"};
     static constexpr const char* profs[] = {"不限职业", "先锋", "近卫", "重装", "狙击",
@@ -414,6 +536,7 @@ void Panel::bonuses(const Run& run, const Operator* op) {
     }
     if (report.stacked_atk) entries.emplace_back("技能叠加攻击", pct(1 + report.stacked_atk));
     if (report.first_damage != 1) entries.emplace_back("首段伤害", ratio(report.first_damage));
+    if (report.spike_hp != 1) entries.emplace_back("年代之刺生命", ratio(report.spike_hp));
     if (report.resident_hp != 1) entries.emplace_back("居民生命", ratio(report.resident_hp));
     if (report.ammo_atk) entries.emplace_back("弹药每段叠攻", pct(1 + report.ammo_atk));
     if (report.ammo_speed) {
@@ -438,6 +561,7 @@ void Panel::bonuses(const Run& run, const Operator* op) {
         }
         ImGui::EndTable();
     }
+    outside_table(run, role, triggers, report);
     switches(run, report, triggers);
     ImGui::Separator();
     ImGui::SetNextItemWidth(200);
@@ -467,9 +591,7 @@ void Panel::bonuses(const Run& run, const Operator* op) {
 
 Enemy Panel::projected(const Run& run, int index) const {
     const auto& s = catalog.stages.at(stage);
-    const bool same = s.topic == run.topic;
-    return preview(s.rows.at(index), s, grade,
-                   same && !run.in_battle ? calculate(run, {}) : BonusReport{}, extra_hp / 100., floor);
+    return preview(s.rows.at(index), s, grade, preview_bonuses(run, s), extra_hp / 100., floor);
 }
 
 void Panel::nodes(const Snapshot& data) {
@@ -588,7 +710,7 @@ void Panel::nodes(const Snapshot& data) {
     if (run.in_battle) ImGui::TextColored(gold, "战斗中手选预览不套用本场效果。在场单位请看「在场血量」。");
     ImGui::TextDisabled("点击一行带入理论 DPS。随机、隐藏组和备用单位可能不会出现。");
     if (table("nodehp", {"敌人", "来源", "关卡生命", "预估上限", "防御", "法抗"})) {
-        auto report = s.topic == run.topic && !run.in_battle ? calculate(run, {}) : BonusReport{};
+        auto report = preview_bonuses(run, s);
         for (int i = 0; i < static_cast<int>(s.rows.size()); ++i) {
             auto& base = s.rows[i];
             if (!show_all && !base.spawn && s.kind() == Kind::ordinary) continue;
@@ -627,9 +749,17 @@ void Panel::damage(const Snapshot& data, const Operator* op) {
     else {
         ImGui::Text("精英 %d   Lv.%d    潜能 %d    信赖属性 %d%%    基础攻击 %.0f",
                     t.phase, t.level, t.potential, t.trust * 2, t.base.atk);
-        ImGui::SameLine();
-        if (t.module) ImGui::Text("   %s Lv.%d", t.module->name.c_str(), t.module->level);
-        else ImGui::TextDisabled("   无生效模组");
+        if (t.module) ImGui::TextColored(teal, "%s  %s Lv.%d    %s", t.module->code.c_str(),
+            t.module->name.c_str(), t.module->level, observed->module_source.c_str());
+        else if (!observed->module.empty()) {
+            const auto& key = observed->module;
+            auto m = std::find_if(p.modules.begin(), p.modules.end(), [&](const auto& v) { return v.id == key; });
+            if (m == p.modules.end()) ImGui::TextColored(gold, "模组 %s 不在当前索引中", key.c_str());
+            else if (!observed->module_level) ImGui::TextColored(gold, "%s · 等级未读到，暂不计入", m->name.c_str());
+            else ImGui::TextColored(gold, "%s Lv.%d · 当前练度未达精二 %d 级，暂不计入",
+                                    m->name.c_str(), observed->module_level, m->unlock);
+        } else if (observed->module_read) ImGui::TextDisabled("未装备模组");
+        else if (!p.modules.empty()) ImGui::TextDisabled("模组信息未读到 · 暂按无模组试算");
         if (!t.trust_known) ImGui::TextColored(gold, "信赖未读到，暂按 0 计算。");
         if (!observed->skills_read && std::none_of(observed->ranks.begin(), observed->ranks.end(),
             [](int n) { return n > 0; }))
@@ -637,19 +767,29 @@ void Panel::damage(const Snapshot& data, const Operator* op) {
     }
     triggers.ammo_skills = t.ammo;
     const auto report = calculate(data.run, p.role, triggers);
-    auto rows = compare_skills(p, t, report);
+    if (t.module && t.module->id == "uniequip_003_radian" && t.module->level >= 2 &&
+        data.run.topic == "rogue_5") {
+        ImGui::SetNextItemWidth(120);
+        ImGui::InputInt("新起点 · 已回收层数（0 到 4）", &triggers.radian_stacks);
+        triggers.radian_stacks = std::clamp(triggers.radian_stacks, 0, 4);
+    }
+    auto rows = compare_skills(p, t, report, {}, &data.run, triggers);
     ImGui::SeparatorText("单体 · 0 甲 0 抗");
     if (p.role.id == "char_1013_chen2") {
         ImGui::TextDisabled("前排目标 ×%.2f    无水地形%s    节弹 %.0f%%    二技能蓄力增加弹量",
                             t.base.basic_power, t.base.chen_y3 ? "，开技能视为有水" : "", t.base.spare_shot * 100);
     }
+    if (p.role.id == "char_1050_chen3")
+        ImGui::TextWrapped("二技能按单个目标存活至结束计算，含落地强化普攻。三技能对零甲零抗靶取剑气保底伤害。");
+    if (p.role.branch == "summoner")
+        ImGui::TextWrapped("按满场同时命中同一目标计算。普攻沿用携带技能的召唤物，未读到时用首个可用配置。");
     auto render = [&](const char* id, const std::vector<DamageLine>& lines) {
         if (!ImGui::BeginTable(id, 7, flags)) return;
-        ImGui::TableSetupColumn("技能", 0, 2.5f);
+        ImGui::TableSetupColumn("技能", 0, 2.2f);
         ImGui::TableSetupColumn("练度", 0, .9f);
         ImGui::TableSetupColumn("单段 DPH", 0, 1.26f);
-        ImGui::TableSetupColumn("单次合计", 0, 1.25f);
-        ImGui::TableSetupColumn("间隔 / 秒", 0, 1.15f);
+        ImGui::TableSetupColumn("总伤", 0, 1.60f);
+        ImGui::TableSetupColumn("时长 / 秒", 0, 1.12f);
         ImGui::TableSetupColumn("DPS", 0, 1.40f);
         ImGui::TableSetupColumn("口径", 0, 2.15f);
         ImGui::TableHeadersRow();
@@ -661,7 +801,7 @@ void Panel::damage(const Snapshot& data, const Operator* op) {
                 ImGui::BeginTooltip();
                 ImGui::PushTextWrapPos(420);
                 ImGui::TextUnformatted(line.text.c_str());
-                if (line.total > 0) ImGui::Text("单次开技合计 %.2f", line.total);
+                if (!line.missing) ImGui::Text("首轮合计 %.2f    间隔 %.3f 秒", line.volley, line.interval);
                 ImGui::PopTextWrapPos();
                 ImGui::EndTooltip();
             }
@@ -669,12 +809,15 @@ void Panel::damage(const Snapshot& data, const Operator* op) {
             else if (line.rank > 7) cell("专 %d", line.rank - 7);
             else cell("Lv.%d", line.rank);
             if (line.missing) {
-                for (int i = 0; i < 5; ++i) cell("%s", "—");
+                for (int i = 0; i < 4; ++i) cell("%s", "—");
+                cell("%s", line.note.c_str());
                 continue;
             }
             cell("%.2f", line.hit);
-            cell("%.2f", line.volley);
-            cell("%.3f", line.interval);
+            cell("%.2f", line.total);
+            if (line.charged_total > 0) ImGui::TextWrapped("蓄力 %.2f", line.charged_total);
+            cell("%.2f", line.seconds);
+            if (line.charged_dps > 0) ImGui::TextWrapped("蓄力 %.2f", line.charged_total / line.charged_dps);
             ImGui::TableNextColumn();
             ImGui::TextColored(teal, "%.2f", line.dps);
             if (line.charged_dps && std::abs(line.dps - line.charged_dps) > .005)
@@ -684,12 +827,27 @@ void Panel::damage(const Snapshot& data, const Operator* op) {
             else ImGui::TextWrapped("%s", line.note.c_str());
         }
         ImGui::EndTable();
+        if (std::none_of(lines.begin(), lines.end(), [](auto& l) { return !l.parts.empty(); })) return;
+        ImGui::PushID(id);
+        if (ImGui::CollapsingHeader("伤害明细", ImGuiTreeNodeFlags_DefaultOpen) &&
+            table("parts", {"技能", "阶段 / 来源", "命中段数", "首段", "总伤", "DPS 贡献"})) {
+            for (const auto& line : lines) for (const auto& part : line.parts) {
+                if (line.slot) cell("S%d", line.slot); else cell("%s", "普攻");
+                cell("%s", part.label.c_str());
+                cell("%d", part.count);
+                cell("%.2f", part.hit);
+                cell("%.2f", part.total);
+                cell("%.2f", line.seconds > 0 ? part.total / line.seconds : 0);
+            }
+            ImGui::EndTable();
+        }
+        ImGui::PopID();
     };
     render("skills", rows);
     switches(data.run, report, triggers);
     if (std::any_of(rows.begin(), rows.end(), [](const auto& line) { return line.generic; }))
         ImGui::TextWrapped("* 通用估算使用技能表数值。特殊天赋、召唤、额外伤害和多阶段机制可能影响结果。");
-    ImGui::TextDisabled("DPH 取首次命中，单次合计包含多段。弹药按整匣平均，限时技能按持续期平均。");
+    ImGui::TextWrapped("DPH 取起手单段，召唤师持续攻击取本体首段。总伤与 DPS 按同一时长统计，弹药按整匣期望。");
     std::optional<Enemy> enemy;
     if (target) for (auto& e : data.enemies) if (e.uid == target) enemy = e;
     if (!enemy && row >= 0 && stage >= 0 && row < int(catalog.stages[stage].rows.size()))
@@ -698,18 +856,24 @@ void Panel::damage(const Snapshot& data, const Operator* op) {
         ImGui::Text("对 %s    防御 %.1f    法抗 %.1f", enemy->name.c_str(), enemy->def, enemy->mr);
         ImGui::SameLine();
         if (ImGui::SmallButton("取消目标")) { target = 0; row = -1; }
-        render("targetskills", compare_skills(p, t, report, *enemy));
+        if (!data.run.in_battle && stage >= 0 && row >= 0 &&
+            data.run.focus != catalog.stages[stage].id && (data.run.topic == "rogue_3" || data.run.topic == "rogue_5")) {
+            auto other = at_node(data.run, catalog.stages[stage]);
+            render("targetskills", compare_skills(p, t, calculate(other, p.role, triggers), *enemy, &other, triggers));
+        } else {
+            render("targetskills", compare_skills(p, t, report, *enemy, &data.run, triggers));
+        }
     }
     if (!data.run.roster.empty() && ImGui::TreeNode("本局干员对比 · 0 甲 0 抗")) {
         if (table("roster", {"干员", "普攻 DPS", "一技能 DPS", "二技能 DPS", "三技能 DPS"})) {
             for (auto& [id, unit] : data.run.roster) {
                 if (!catalog.ops.contains(id) || !unit.level) continue;
                 auto& profile = catalog.ops.at(id);
-                Training train(catalog, profile, &unit);
+                Training train(catalog, profile, id == selected && observed ? &*observed : &unit);
                 if (!train.live) continue;
-                auto buffs = calculate(data.run, profile.role, id == selected ? triggers :
-                    choices.contains(id) ? choices.at(id) : Conditions{});
-                auto result = compare_skills(profile, train, buffs);
+                const auto options = id == selected ? triggers : choices.contains(id) ? choices.at(id) : Conditions{};
+                auto buffs = calculate(data.run, profile.role, options);
+                auto result = compare_skills(profile, train, buffs, {}, &data.run, options);
                 ImGui::TableNextColumn();
                 ImGui::PushID(id.c_str());
                 if (ImGui::Selectable(profile.name.c_str(), id == selected, ImGuiSelectableFlags_SpanAllColumns))
@@ -729,6 +893,69 @@ void Panel::damage(const Snapshot& data, const Operator* op) {
         live_stats(*op);
         ImGui::TreePop();
     }
+}
+
+void Panel::combat(const Snapshot& data, const Operator* op) {
+    if (data.battle || !data.deployed.empty()) {
+        ImGui::SeparatorText("场上实读 · 已含作战效果");
+        if (data.deployed.empty()) ImGui::TextDisabled("暂无已部署单位。");
+        else if (table("deployed", {"场上单位", "状态", "生命上限", "攻击", "防御", "法抗", "攻速", "间隔 / 秒"})) {
+            int i = 0;
+            for (const auto& unit : data.deployed) {
+                cell("%d  %s", ++i, unit.name.empty() ? unit.id.c_str() : unit.name.c_str());
+                cell("%s", unit.active ? "技能中" : "常态");
+                for (auto value : unit.current) cell("%.2f", value);
+                cell("%.3f", unit.interval);
+            }
+            ImGui::EndTable();
+        }
+        if (op && op->deployed && ImGui::TreeNode("所选干员的入场与当前属性")) {
+            live_stats(*op);
+            ImGui::TreePop();
+        }
+    }
+    if (!catalog.ops.contains(selected)) {
+        ImGui::TextWrapped("选择干员并加载 V5 索引后，可查看各技能的面板预估。");
+        return;
+    }
+    const auto& p = catalog.ops.at(selected);
+    const Training t(catalog, p, observed ? &*observed : nullptr);
+    ImGui::SeparatorText("作战面板预估 · 每行显示单个单位");
+    if ((observed && !t.live) || !p.phases.at(t.phase).hp[0]) {
+        ImGui::TextWrapped("本局练度或属性数据不完整，请确认已加载 V5 索引。");
+        return;
+    }
+    ImGui::Text("%s    精英 %d  Lv.%d   潜能 %d    %s", p.name.c_str(), t.phase, t.level, t.potential,
+                t.live ? "本局练度" : "队外满级试算");
+    ImGui::SameLine();
+    if (t.module) ImGui::TextColored(teal, " %s Lv.%d", t.module->name.c_str(), t.module->level);
+    else if (observed && !observed->module_read) ImGui::TextDisabled(" 模组未读到");
+    else ImGui::TextDisabled(" 无生效模组");
+    auto options = triggers;
+    options.ammo_skills = t.ammo;
+    const auto buffs = calculate(data.run, p.role, options);
+    const auto lines = compare_skills(p, t, buffs, {}, &data.run, options);
+    if (ImGui::BeginTable("forecast", 8, flags)) {
+        ImGui::TableSetupColumn("阶段 / 单位", 0, 2.2f);
+        for (auto col : {"生命上限", "攻击", "防御", "法抗", "攻速", "间隔 / 秒", "阻挡"})
+            ImGui::TableSetupColumn(col, 0, 1.f);
+        ImGui::TableHeadersRow();
+        for (const auto& line : lines) for (const auto& s : line.stats) {
+            ImGui::TableNextColumn();
+            if (line.slot) ImGui::TextWrapped("S%d  %s%s", line.slot, s.label.c_str(), line.generic ? " *" : "");
+            else ImGui::TextWrapped("常态  %s", s.label.c_str());
+            cell("%.1f", s.hp);
+            cell("%.2f", s.atk);
+            cell("%.1f", s.def);
+            cell("%.1f", s.mr);
+            cell("%.1f", s.speed);
+            cell("%.3f", s.interval);
+            cell("%.0f", s.block);
+        }
+        ImGui::EndTable();
+    }
+    ImGui::TextWrapped("预估按当前藏品与条件计算，不叠加场上读数。攻速 100 为基础值，间隔按 30 帧取整。"
+                       "带 * 的技能使用通用规则，特殊天赋与临时效果以实读为准。");
 }
 
 void Panel::enemies(const Snapshot& data) {

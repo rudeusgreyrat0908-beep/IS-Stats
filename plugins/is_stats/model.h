@@ -30,6 +30,21 @@ struct Operator {
     std::string module;
     std::array<int, 3> ranks{};
     bool skills_read = false;
+    bool module_read = false;
+    std::string module_source;
+    bool set_module(const std::string& key, int tier, const char* source) {
+        if (!key.starts_with("uniequip_") || key.starts_with("uniequip_001_")) return false;
+        // Do not confuse token or unrelated template equipment with this operator.
+        const auto suffix = id.find('_', 5);
+        if (suffix != std::string::npos && !key.ends_with(id.substr(suffix))) return false;
+        if (tier < 1 || tier > 3) {
+            if (module.empty()) { module = key; module_source = source; }
+            return false;
+        }
+        module = key; module_level = tier; module_read = true;
+        module_source = source;
+        return true;
+    }
     bool operator==(const Operator&) const = default;
 };
 
@@ -59,6 +74,22 @@ struct Source {
     bool owned = true;
 };
 
+struct Outside {
+    std::string id, kind, name, usage, status;
+    std::vector<std::string> effects;
+    bool selected = false;
+    int layer = -1;
+};
+
+inline std::string outside_kind(const std::string& id) {
+    if (id.starts_with("node_effect_") || id.starts_with("rogue_3_totem_")) return "密文板";
+    if (id.starts_with("rogue_4_fragment_F_")) return "灵感";
+    if (id.starts_with("rogue_5_copper_") || id.starts_with("rogue_5_change_copper_") ||
+        id.starts_with("rogue_5_gild_")) return "通宝";
+    if (id.starts_with("rogue_6_feature_scrap_") || id.starts_with("rogue_6_scrap_P_")) return "加工品";
+    return {};
+}
+
 struct Run {
     std::string topic;
     std::string focus, level_id, focus_zone;
@@ -71,6 +102,9 @@ struct Run {
     std::vector<Source> sources;
     std::map<std::string, Operator> roster;
     std::string warning;
+    std::vector<std::string> attached;
+    std::vector<Outside> outside;
+    bool has_inspiration = false;
 };
 
 // Zone dictionary keys are opaque. In particular zone_sky_1 and ro6_t_8
@@ -93,6 +127,7 @@ struct Snapshot {
     Run run;
     std::map<std::string, Operator> units;
     std::vector<Enemy> enemies;
+    std::vector<Operator> deployed;
     std::string error;
     bool battle = false;
 };
@@ -116,6 +151,7 @@ struct Conditions {
     // An explicit choice affects only the conditional parts of that source.
     std::map<std::string, bool> enabled;
     std::map<std::string, int> stacks;
+    int radian_stacks = 0;
     int uses = 1, scrap = 0, value = 0, free_slots = 0;
     bool ammo_skills = true;
     bool special_tile = false, fresh_enemy = true;
@@ -147,13 +183,16 @@ struct BonusReport {
         }
         return total;
     }
-    double resident_hp = 1;
+    double resident_hp = 1, spike_hp = 1;
     Modifier get(const std::string& key) const {
         auto it = attributes.find(key);
         return it == attributes.end() ? Modifier{} : it->second;
     }
 };
 
+// Preview sources are never replayed over a battle input.
+bool add_forecast(Run& run, const Outside& row, Source source);
+Source inspiration(const std::string& id);
 BonusReport calculate(const Run& run, const Role& role, const Conditions& triggers = {});
 const char* reason(const Effect& effect);
 const char* attr_name(const std::string& key);
